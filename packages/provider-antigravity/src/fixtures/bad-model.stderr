@@ -1,0 +1,1 @@
+error: invalid model selection (--model "no-such-model" --effort ""): model no-such-model is not recognized as a known model or custom model in settings

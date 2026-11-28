@@ -1,0 +1,20 @@
+{
+  "name": "@archon/provider-antigravity",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "main": "./src/index.ts",
+  "types": "./src/index.ts",
+  "exports": {
+    ".": "./src/index.ts",
+    "./plugin": "./src/plugin.ts"
+  },
+  "scripts": {
+    "test": "bun test src",
+    "type-check": "bun x tsc --noEmit",
+    "build": "bun build --compile --target=bun-linux-x64 src/plugin.ts --outfile dist/archon-provider-antigravity-linux-x64"
+  },
+  "dependencies": {
+    "@archon/provider-contract": "workspace:*"
+  }
+}
