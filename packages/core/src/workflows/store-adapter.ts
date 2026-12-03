@@ -37,6 +37,7 @@ import { createLogger } from '@archon/paths';
 import type { IGitHubAppAuthProvider } from '../github-auth/types';
 import { createGitHubAppAuthProvider } from '../github-auth/auth';
 import { installGitHubCliShim } from '../github-auth/gh-shim-install';
+import { ensureLoopbackCredentialEndpoint } from '../github-auth/credential-endpoint';
 import { loadGitHubAppConfig, isPerUserGitHubEnabled } from '../github-auth/config';
 import { getDecryptedAccessToken, getUserGithubAuthor } from '../db/user-github-token-store';
 import { isPerUserProviderKeysEnabled } from '../credentials/config';
@@ -323,6 +324,8 @@ export function createWorkflowDeps(
           resolveInstallationToken: (owner, repo): Promise<string> =>
             provider.getInstallationToken(owner, repo),
           installCliShim: installGitHubCliShim,
+          startCredentialEndpoint: (owner, repo): { port: string; key: string } =>
+            ensureLoopbackCredentialEndpoint(provider, owner, repo),
         }
       : undefined,
     // Per-user token policy (PR-C): when per-user mode is on, route a run's

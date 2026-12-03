@@ -1,5 +1,5 @@
 import { createLogger } from '@archon/paths';
-import { delimiter, join } from 'path';
+import { delimiter, join, resolve } from 'path';
 import { removeArtifactFile, writeArtifactFile } from './artifact-writes';
 import {
   MANAGED_PROVIDER_CREDENTIAL_RELATIVE_PATHS,
@@ -92,15 +92,16 @@ export async function resolveWorkflowGithubEnvironment(
   // Only the App token is refreshed; a per-user token or scrub replaces it.
   const ghShim =
     installation && user.GH_TOKEN === undefined
-      ? resolveGithubCliShimEnv(installation, environment.envVars?.PATH)
-      : {};
+      ? await resolveGithubCliShimEnv(installation, environment.envVars)
+      : { env: {}, protectedKeys: [] };
   return {
     ...environment,
-    envVars: { ...environment.envVars, ...bot, ...ghShim, ...user },
+    envVars: { ...environment.envVars, ...bot, ...ghShim.env, ...user },
     protectedEnvKeys: [
       ...new Set([
         ...(environment.protectedEnvKeys ?? []),
         ...Object.keys(bot),
+        ...ghShim.protectedKeys,
         ...userProtectedKeys,
       ]),
     ],
@@ -125,36 +126,79 @@ async function resolveAppInstallationForWorkflow(
 
 /**
  * Put the `gh` shim first on the run's PATH so each `gh` call gets a current
- * installation token instead of the dispatch-time one, which can expire
- * mid-run. The shim's only token source is the App-mode server's loopback
- * endpoint, so a process without ARCHON_PORT (a standalone CLI run) keeps the
- * dispatch token. Codex shells also keep it: Codex's shell snapshot restores a
- * fixed PATH, and Archon does not override that provider setting. Windows keeps
- * it too: the shim is a POSIX script, and Windows env keys are case-insensitive,
+ * installation token instead of the dispatch-time one, which GitHub expires
+ * after an hour. The shim's token source is a loopback endpoint: the App-mode
+ * server's when it published ARCHON_PORT, otherwise (a standalone CLI run) one
+ * this process serves itself through `startCredentialEndpoint`, with a key only
+ * the run's environment carries. Without either, the run keeps the dispatch
+ * token. Codex shells also keep it: Codex's shell snapshot restores a fixed
+ * PATH, and Archon does not override that provider setting. Windows keeps it
+ * too: the shim is a POSIX script, and Windows env keys are case-insensitive,
  * so a PATH key here would sit beside the inherited `Path`.
+ *
+ * git gets the same refresh: GIT_CONFIG_PARAMETERS (command scope, which wins
+ * over every config file) resets the github.com helper list and names
+ * git-credential-archon alone. A helper from the host's config, such as
+ * `gh auth git-credential` by absolute path, would otherwise answer first with
+ * the expired GH_TOKEN and `git push` would fail with "Invalid username or token".
  */
-function resolveGithubCliShimEnv(
+async function resolveGithubCliShimEnv(
   installation: { repo: string; app: GithubApp },
-  runPath: string | undefined
-): Record<string, string> {
-  const port = process.env.ARCHON_PORT;
-  if (process.platform === 'win32' || !port) {
-    getLog().warn(
-      {
-        repo: installation.repo,
-        reason: process.platform === 'win32' ? 'windows_unsupported' : 'archon_port_unset',
-      },
-      'workflow.gh_token_refresh_unavailable'
-    );
-    return {};
-  }
-  const basePath = runPath ?? process.env.PATH;
-  const shimDir = installation.app.installCliShim();
-  return {
-    PATH: basePath ? `${shimDir}${delimiter}${basePath}` : shimDir,
-    ARCHON_PORT: port,
-    ARCHON_GITHUB_APP_REPO: installation.repo,
+  runEnv: Record<string, string> | undefined
+): Promise<{ env: Record<string, string>; protectedKeys: string[] }> {
+  const unavailable = (
+    reason: string
+  ): { env: Record<string, string>; protectedKeys: string[] } => {
+    getLog().warn({ repo: installation.repo, reason }, 'workflow.gh_token_refresh_unavailable');
+    return { env: {}, protectedKeys: [] };
   };
+  if (process.platform === 'win32') return unavailable('windows_unsupported');
+  let port = process.env.ARCHON_PORT;
+  let key: string | undefined;
+  if (!port) {
+    const start = installation.app.startCredentialEndpoint;
+    if (!start) return unavailable('archon_port_unset');
+    const [owner, repo] = installation.repo.split('/') as [string, string];
+    try {
+      ({ port, key } = start(owner, repo));
+    } catch (err) {
+      getLog().error(
+        { err: err as Error, repo: installation.repo },
+        'workflow.gh_token_refresh_endpoint_failed'
+      );
+      return unavailable('credential_endpoint_failed');
+    }
+  }
+  const basePath = runEnv?.PATH ?? process.env.PATH;
+  const shimDir = installation.app.installCliShim();
+  const helperPath = resolve(shimDir, '..', 'git-credential-archon');
+  const gitParameters = (
+    runEnv?.GIT_CONFIG_PARAMETERS ?? process.env.GIT_CONFIG_PARAMETERS
+  )?.trim();
+  const credentialParameters = [
+    'credential.https://github.com.helper=',
+    `credential.https://github.com.helper=!${shellQuote(helperPath)}`,
+    'credential.https://github.com.useHttpPath=true',
+  ]
+    .map(shellQuote)
+    .join(' ');
+  return {
+    env: {
+      PATH: basePath ? `${shimDir}${delimiter}${basePath}` : shimDir,
+      ARCHON_PORT: port,
+      ARCHON_GITHUB_APP_REPO: installation.repo,
+      GIT_CONFIG_PARAMETERS: gitParameters
+        ? `${gitParameters} ${credentialParameters}`
+        : credentialParameters,
+      ...(key ? { ARCHON_GIT_CREDENTIAL_KEY: key } : {}),
+    },
+    protectedKeys: key ? ['ARCHON_GIT_CREDENTIAL_KEY'] : [],
+  };
+}
+
+/** Single-quote for sh and for git's GIT_CONFIG_PARAMETERS, which uses the same quoting. */
+function shellQuote(value: string): string {
+  return `'${value.replaceAll("'", "'\\''")}'`;
 }
 
 /**
