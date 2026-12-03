@@ -317,6 +317,13 @@ export interface WorkflowDeps {
      * on PATH. Throws when installation fails.
      */
     installCliShim: () => string;
+    /**
+     * Optional: serve the `gh` shim's and git credential helper's loopback
+     * endpoint from this process, for (owner, repo), when no App-mode server
+     * publishes ARCHON_PORT (a standalone CLI run). Returns the bound port and
+     * the key the helper must present. Throws when the endpoint cannot start.
+     */
+    startCredentialEndpoint?: (owner: string, repo: string) => { port: string; key: string };
   };
   /**
    * Optional: resolve the originating user's personal GitHub token (decrypted,

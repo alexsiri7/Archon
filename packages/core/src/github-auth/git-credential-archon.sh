@@ -67,9 +67,20 @@ if [ "$port" -lt 1 ] || [ "$port" -gt 65535 ]; then
 fi
 url="http://127.0.0.1:$port/internal/git-credential"
 
+# A CLI-hosted endpoint (no server) requires the per-process key its run env
+# carries. It goes to curl on stdin (`-H @-`), never in argv, where other local
+# accounts could read it from the process list.
+key="${ARCHON_GIT_CREDENTIAL_KEY:-}"
+case "$key" in
+  *[!0-9a-f]*)
+    printf 'git-credential-archon: invalid credential key\n' >&2
+    exit 0
+    ;;
+esac
+
 # Bound curl's wait without forwarding server or transport text into diagnostics.
-resp=$(curl -fsS --connect-timeout 2 --max-time 5 -X POST \
-  -H 'Content-Type: application/json' \
+resp=$(printf 'X-Archon-Credential-Key: %s\n' "$key" | curl -fsS --connect-timeout 2 --max-time 5 -X POST \
+  -H 'Content-Type: application/json' -H @- \
   -d "{\"host\":\"$host\",\"path\":\"$path\"}" "$url" 2>/dev/null)
 curl_status=$?
 if [ "$curl_status" -ne 0 ]; then
