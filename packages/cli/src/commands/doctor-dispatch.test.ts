@@ -7,7 +7,13 @@ import { clearRegistry, registerProvider } from '@archon/providers';
 import { descriptor } from '@archon/providers/claude/descriptor';
 
 mock.module('@archon/core', () => ({
-  loadConfig: async () => ({ assistant: 'fixture', assistants: { fixture: {} } }),
+  // Fork: the bundled factory pack pins `provider: claude`, which this fixture-only
+  // registry lacks; the test is about the fixture diagnostic, not the bundled workflows.
+  loadConfig: async () => ({
+    assistant: 'fixture',
+    assistants: { fixture: {} },
+    defaults: { loadDefaultWorkflows: false },
+  }),
   pool: { query: async () => [] },
   getDatabaseType: () => 'sqlite',
   getSchemaVersion: async () => null,
