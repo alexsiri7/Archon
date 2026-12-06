@@ -12,7 +12,11 @@ import { resolveBashPath } from '@archon/git';
 import type { ExecNode } from '../../../schemas';
 import { writeInvocationListings } from '../../../invocation-listings';
 import { currentAdoptedRunDir, substituteWorkflowVariables } from '../../../workflow-variables';
-import { formatHostSpawnFailure, formatSubprocessFailure } from '../../../executor-shared';
+import {
+  formatHostSpawnFailure,
+  formatSubprocessFailure,
+  retainStreamTail,
+} from '../../../executor-shared';
 import { safeSendMessage, type SendMessageContext } from '../../../platform-messages';
 import { getLog } from '../../log';
 import { beginExecution, observeNodeCheckout, type RunLayersContext } from '../../run-context';
@@ -135,12 +139,15 @@ export async function executeBashNode(
     // Trim trailing newline from stdout (common shell behavior)
     const trimmedStdout = stdout.replace(/\n$/, '');
 
-    if (stderr.trim()) {
-      getLog().warn({ nodeId: node.id, stderr: stderr.trim() }, 'bash_node_stderr');
+    // The node may write up to the output limit to stderr; relay only the bounded tail
+    // the retained evidence keeps, so a verbose success cannot flood a chat or the log.
+    const stderrTail = retainStreamTail(stderr);
+    if (stderrTail) {
+      getLog().warn({ nodeId: node.id, stderr: stderrTail }, 'bash_node_stderr');
       await safeSendMessage(
         platform,
         conversationId,
-        `Bash node '${node.id}' stderr:\n\`\`\`\n${stderr.trim()}\n\`\`\``,
+        `Bash node '${node.id}' stderr:\n\`\`\`\n${stderrTail}\n\`\`\``,
         nodeContext
       );
     }
@@ -251,6 +258,14 @@ async function recordBashFailure(
     'dag_node_failed'
   );
 
+  const failureKind = contractFailure
+    ? 'output_contract'
+    : err.cancelled
+      ? 'cancelled'
+      : isTimeout
+        ? 'timeout'
+        : 'exec_failed';
+
   return recordNodeState(
     { store: ctx.deps.store, logDir: ctx.logDir },
     finishNodeExecution(
@@ -258,16 +273,13 @@ async function recordBashFailure(
       {
         status: 'failed',
         error: errorMsg,
-        failureKind: contractFailure
-          ? 'output_contract'
-          : err.cancelled
-            ? 'cancelled'
-            : isTimeout
-              ? 'timeout'
-              : 'exec_failed',
+        // A killed process can still exit with a number (a SIGTERM trap); that status
+        // describes the kill, not a failure of the command.
+        exitCode: failureKind === 'exec_failed' ? formatted.exitCode : undefined,
+        failureKind,
         ...(contractFailure ? { retryable: false as const } : {}),
       },
-      { output: { text: '' } }
+      formatted.capturedOutput ? { output: formatted.capturedOutput } : {}
     )
   );
 }

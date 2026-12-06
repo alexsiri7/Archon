@@ -15,6 +15,7 @@ import {
   type WorkflowRun,
   type WorkflowWaitContext,
 } from '@archon/workflows/schemas/workflow-run';
+import { CONTAINER_ISOLATION_MARKER } from '@archon/workflows/schemas/run-metadata';
 import { PAUSE_CAUSE_METADATA_KEY, pauseCauseOfWait } from '@archon/workflows/schemas/pause-cause';
 import {
   answeredAttentionWait,
@@ -23,6 +24,7 @@ import {
   waitAnsweredEvent,
   waitCompletionEvents,
   waitContinuedEvent,
+  waitStartedEvent,
   type AttentionAnswerWrite,
   type AttentionLabelWrite,
   type NodeStateEventInput,
@@ -70,18 +72,7 @@ export async function pauseWorkflowRunForWait(
         throw new Error(`Workflow run not found or not in running state (id: ${id})`);
       }
       if (pause.kind === 'started') {
-        await insertWorkflowEvent(query, {
-          workflow_run_id: id,
-          event_type: 'wait_started',
-          step_name: pause.stepName,
-          data: {
-            kind: parsedWaitContext.kind,
-            ...(parsedWaitContext.kind !== 'attention'
-              ? { resume_at: parsedWaitContext.resumeAt }
-              : {}),
-            ...(parsedWaitContext.kind === 'event' ? { event: parsedWaitContext.event } : {}),
-          },
-        });
+        await insertWorkflowEvent(query, waitStartedEvent(id, parsedWaitContext, pause.stepName));
       } else {
         await insertWorkflowEvent(query, waitContinuedEvent(id, parsedWaitContext));
       }
@@ -138,6 +129,16 @@ export async function clearWorkflowWaitContext(
 }
 
 /**
+ * `expr`, a read of JSON in `column`, guarded for SQLite: it stores JSON as TEXT, so a
+ * malformed row must read as NULL instead of failing the whole scan.
+ */
+function validJson(column: string, expr: string): string {
+  return getDatabaseType() === 'postgresql'
+    ? expr
+    : `CASE WHEN json_valid(${column}) THEN ${expr} END`;
+}
+
+/**
  * Return a bounded set of runs eligible for a resume claim: due time, event and usage-limit
  * waits, due quota resumes an older binary scheduled, answered gates and attention waits,
  * and runs released for an unreadable source. The answered clauses mirror
@@ -148,7 +149,10 @@ export async function listDueWorkflowContinuations(
   limit: number
 ): Promise<WorkflowRun[]> {
   const dialect = getDialect();
-  const metadataText = (path: string): string => dialect.jsonText('metadata', path);
+  // A row whose metadata does not read is no candidate, so it cannot fail every waker's scan
+  // and every attention read with it.
+  const metadataText = (path: string): string =>
+    validJson('metadata', dialect.jsonText('metadata', path));
   const resumeAt = metadataText('wait.resumeAt');
   const signaledAt = metadataText('wait.signaledAt');
   const waitKind = metadataText('wait.kind');
@@ -156,13 +160,13 @@ export async function listDueWorkflowContinuations(
   const scheduledTriggeredAt = metadataText('scheduled_resume.triggeredAt');
   const retryAt = metadataText('continuation_retry_at');
   const answeredGate = `status = 'paused' AND ${metadataText('wait')} IS NULL
-               AND COALESCE(${metadataText('isolation')}, '') <> 'container'
+               AND COALESCE(${metadataText(CONTAINER_ISOLATION_MARKER.key)}, '') <> '${CONTAINER_ISOLATION_MARKER.value}'
                AND ${metadataText('approval.resolved')} IN ('approved', 'rejected')
                AND ${metadataText('approval.pauseId')} IS NOT NULL
                AND COALESCE(${metadataText('approval.nodeId')}, '') <> ''
                AND COALESCE(${metadataText('approval.type')}, 'approval') NOT IN ('child_workflow', 'fan_out', 'writeback')`;
   const answeredAttention = `status = 'paused' AND ${waitKind} = 'attention'
-               AND COALESCE(${metadataText('isolation')}, '') <> 'container'
+               AND COALESCE(${metadataText(CONTAINER_ISOLATION_MARKER.key)}, '') <> '${CONTAINER_ISOLATION_MARKER.value}'
                AND ${metadataText('wait.pauseId')} IS NOT NULL
                AND ${metadataText('wait.answer')} IS NOT NULL`;
   // Each row sorts by its own kind's time. A run resumed from a quota schedule keeps the
@@ -185,13 +189,22 @@ export async function listDueWorkflowContinuations(
           OR (${answeredGate})
           OR (${answeredAttention})
           OR (status = 'paused' AND ${metadataText(`${SOURCE_RELEASE_METADATA_KEY}.nodeId`)} IS NOT NULL
-              AND COALESCE(${metadataText('isolation')}, '') <> 'container'))
+              AND COALESCE(${metadataText(CONTAINER_ISOLATION_MARKER.key)}, '') <> '${CONTAINER_ISOLATION_MARKER.value}'))
        ORDER BY CASE WHEN ${dueAt} IS NULL THEN 1 ELSE 0 END, ${dueAt} ASC, id ASC
        LIMIT $2 OFFSET $3`,
         [now.toISOString(), limit, offset]
       );
       for (const row of result.rows) {
-        const run = normalizeWorkflowRun(row);
+        let run: WorkflowRun;
+        try {
+          run = normalizeWorkflowRun(row);
+        } catch {
+          // One row that does not decode is no candidate, as one whose metadata does not
+          // read; the attention queue's own read reports it. Parser errors can quote stored
+          // data, so only the id is logged.
+          getLog().error({ workflowRunId: row.id }, 'db.workflow_continuation_due_row_unreadable');
+          continue;
+        }
         if (
           run.status !== 'paused' ||
           readSourceRelease(run.metadata) ||
@@ -223,9 +236,6 @@ export async function listWorkflowEventSignalCandidates(
 ): Promise<WorkflowEventSignalCandidate[]> {
   const postgres = getDatabaseType() === 'postgresql';
   const dialect = getDialect();
-  // SQLite stores JSON as TEXT, so a malformed row must read as NULL instead of failing the scan.
-  const validJson = (column: string, expr: string): string =>
-    postgres ? expr : `CASE WHEN json_valid(${column}) THEN ${expr} END`;
   const runJson = (path: string): string =>
     validJson('r.metadata', dialect.jsonText('r.metadata', `wait.${path}`));
   const eventJson = (path: string): string => validJson('e.data', dialect.jsonText('e.data', path));
@@ -361,7 +371,7 @@ export async function answerAttentionWait(
         );
       if (!answered) return { answered: false };
       await writeWaitContext(query, id, answered);
-      await insertWorkflowEvent(query, waitAnsweredEvent(id, answered));
+      await insertWorkflowEvent(query, waitAnsweredEvent(id, answered, write.fromRun));
       return { answered: true };
     });
   } catch (error) {

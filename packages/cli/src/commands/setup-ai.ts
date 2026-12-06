@@ -286,6 +286,11 @@ export async function selectSetupProviders(
   return ids;
 }
 
+/**
+ * Ask which providers to add, install their plugins, and collect each one's authentication
+ * and the default assistant. Installing plugins is the only write; env and config values
+ * are returned for the caller to save.
+ */
 export async function collectAIConfig(
   options: Pick<SetupOptions, 'providers' | 'repoPath'>,
   install: (ids: readonly string[]) => Promise<void> = ids =>
@@ -306,6 +311,8 @@ export async function collectAIConfig(
   let piModel: string | undefined;
   let piApiKey: string | undefined;
   let piApiKeyEnvVar: string | undefined;
+  let piApiKeyEnvVars: readonly string[] | undefined;
+  let piLogin: boolean | undefined;
 
   // Collect Claude auth if selected
   if (hasClaude) {
@@ -327,6 +334,8 @@ export async function collectAIConfig(
     piModel = piConfig.model;
     piApiKey = piConfig.apiKey;
     piApiKeyEnvVar = piConfig.apiKeyEnvVar;
+    piApiKeyEnvVars = piConfig.apiKeyEnvVars;
+    piLogin = piConfig.piLogin;
   }
 
   const defaultAssistant = await selectDefaultAssistant(selectedProviders);
@@ -351,6 +360,8 @@ export async function collectAIConfig(
     piModel,
     piApiKey,
     piApiKeyEnvVar,
+    piApiKeyEnvVars,
+    piLogin,
     defaultAssistant,
     ...(selectedProviders.length > 0 ? { defaultAssistantSelected: true } : {}),
     ...(defaultModel !== undefined ? { defaultModel } : {}),

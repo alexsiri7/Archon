@@ -1,7 +1,7 @@
 import { scriptInvocation } from '../../script-invocation';
 import { bashInvocation } from '../../bash-invocation';
 import { mkdir } from 'node:fs/promises';
-import { execFileAsync, resolveBashPath } from '@archon/git';
+import { resolveBashPath } from '@archon/git';
 import { certifyExecOutput } from '../../dag/nodes/exec/exec-output';
 import { discoverScriptsForCwd } from '../../script-discovery';
 import {
@@ -12,12 +12,12 @@ import {
 import {
   hostSpawnFailure,
   isSubprocessTimeout,
-  redactSubprocessError,
+  runSubprocess,
   type RawSubprocessRejection,
 } from '../../subprocess';
-import { collectCredentialValues } from '@archon/paths/credential-redaction';
 import { assertWorkflowSourceIntegrity } from '../../workflow-source';
 import { buildExecNodeEnvironment } from '../../exec-environment';
+import { currentNodeScratchDir } from '../../workflow-variables';
 import type { NodeExecutionMetadata } from '../../schemas/node-execution';
 import type { ExecNode } from '../../schemas';
 import type { DryRunContext } from '../context';
@@ -37,8 +37,10 @@ export async function executeCodeNode(
     // a pure-stub dry run creates no directory.
     await mkdir(ctx.artifactsDir, { recursive: true });
     await mkdir(ctx.stateDir, { recursive: true });
+    const nodeScratchDir = currentNodeScratchDir();
+    if (nodeScratchDir !== undefined) await mkdir(nodeScratchDir, { recursive: true });
+    // runSubprocess layers this over the host `process.env`, as a live host node does.
     const env = {
-      ...process.env,
       ...ctx.envVars,
       PYTHONDONTWRITEBYTECODE: '1',
       PWD: ctx.execWorkspace,
@@ -63,25 +65,24 @@ export async function executeCodeNode(
         inputEnvKeys: Object.keys(inputEnv),
       }),
     };
-    const credentialValues = collectCredentialValues(
-      env,
-      ctx.protectedEnvKeys,
-      ctx.protectedCredentialValues
-    );
-    let result: Awaited<ReturnType<typeof execFileAsync>>;
+    // The live path's subprocess boundary, so a dry run shares its output limit, overflow
+    // message and credential redaction.
+    let result: Awaited<ReturnType<typeof runSubprocess>>;
     try {
-      result = await execFileAsync(command, args, {
+      result = await runSubprocess({ kind: 'host' }, command, args, {
         input,
         cwd: ctx.execWorkspace,
         timeout: node.timeout ?? 300_000,
         env,
+        protectedEnvKeys: ctx.protectedEnvKeys,
+        protectedCredentialValues: ctx.protectedCredentialValues,
+        retention: { standalone: true },
       });
     } catch (error) {
-      const err = redactSubprocessError(error as RawSubprocessRejection, credentialValues);
-      return { error: codeNodeFailure(node, command, err) };
+      return { error: codeNodeFailure(node, command, error as RawSubprocessRejection) };
     }
     // The real run's gate, so a fixture cannot pass a node whose stdout the engine would reject.
-    return certifyExecOutput(node, result.stdout.replace(/\n$/, ''), credentialValues);
+    return certifyExecOutput(node, result.stdout.replace(/\n$/, ''), result.credentialValues);
   } catch (error) {
     return { error: (error as Error).message };
   }
@@ -107,10 +108,15 @@ async function resolveCodeInvocation(
     return { command: resolveBashPath(), ...bashInvocation(code) };
   }
   if (isInlineScript(code)) {
-    return scriptInvocation(node.runtime, { kind: 'inline', code }, node.deps);
+    return scriptInvocation(node.runtime, { kind: 'inline', code }, node.deps, ctx.artifactsDir);
   }
   await assertWorkflowSourceIntegrity(ctx.sourceRoots);
   const script = (await discoverScriptsForCwd(ctx.cwd, ctx.sourceRoots)).get(code);
   if (!script) throw new Error(`Named script '${code}' was not found`);
-  return scriptInvocation(script.runtime, { kind: 'file', path: script.path }, node.deps);
+  return scriptInvocation(
+    script.runtime,
+    { kind: 'file', path: script.path },
+    node.deps,
+    ctx.artifactsDir
+  );
 }

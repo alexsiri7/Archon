@@ -17,6 +17,7 @@ import {
   type CostPerCard,
   type CountCard,
   type RatioCard,
+  type ScoreCard,
 } from './model';
 
 interface MetricsOverviewProps {
@@ -56,7 +57,7 @@ export function MetricsOverview({
         <EmptyState
           title="No pack declares overview cards."
           action={
-            <Link to={detailsPath} className="text-[12px] text-accent-bright underline">
+            <Link to={detailsPath} className="text-console-12 text-accent-bright underline">
               Details
             </Link>
           }
@@ -65,30 +66,55 @@ export function MetricsOverview({
         packs.map(pack => (
           <div key={`${pack.source}:${pack.pack}`} className="flex flex-col gap-2">
             {packs.length > 1 ? (
-              <h2 className="font-mono text-[11px] uppercase tracking-[0.1em] text-text-tertiary">
+              <h2 className="font-mono text-console-11 uppercase tracking-widest text-text-tertiary">
                 {pack.pack}
               </h2>
             ) : null}
-            <div className="grid grid-cols-1 gap-4 md:grid-cols-3">
-              {pack.cards.map((view, i) => (
-                <Link
-                  key={i}
-                  to={`${detailsPath}#${metricAnchor(cardMetric(view))}`}
-                  className="flex flex-col gap-2 rounded-[12px] border border-border px-5 py-4 transition-colors hover:border-border-bright"
-                  data-card={view.shape}
-                >
-                  <h3 className="text-[12px] font-medium text-text-secondary">{view.title}</h3>
-                  {report === undefined ? (
-                    SKELETON
-                  ) : (
-                    <CardBody card={buildCard(view, report, calibrations)} names={names} />
-                  )}
-                </Link>
-              ))}
-            </div>
+            <MetricCards
+              cards={pack.cards}
+              report={report}
+              calibrations={calibrations}
+              names={names}
+              detailsPath={detailsPath}
+            />
           </div>
         ))
       )}
+    </div>
+  );
+}
+
+/** A pack's cards over one report: titles over skeletons until the report has loaded. */
+export function MetricCards({
+  cards,
+  report,
+  calibrations,
+  names,
+  detailsPath,
+}: {
+  cards: MetricViews['packs'][number]['cards'];
+  report: MetricsReport | undefined;
+  calibrations: Calibrations;
+  names: ReadonlyMap<string, string>;
+  detailsPath: string;
+}): ReactElement {
+  return (
+    <div className="grid grid-cols-1 gap-4 md:grid-cols-3">
+      {cards.map((view, i) => (
+        <Link
+          key={i}
+          to={`${detailsPath}#${metricAnchor(cardMetric(view))}`}
+          className="flex flex-col gap-2 rounded-console-12 border border-border px-5 py-4 transition-colors hover:border-border-bright"
+          data-card={view.shape}
+        >
+          <h3 className="text-console-12 font-medium text-text-secondary">{view.title}</h3>
+          {report === undefined ? (
+            SKELETON
+          ) : (
+            <CardBody card={buildCard(view, report, calibrations)} names={names} />
+          )}
+        </Link>
+      ))}
     </div>
   );
 }
@@ -97,7 +123,7 @@ function Alert({ children }: { children: ReactNode }): ReactElement {
   return (
     <p
       role="alert"
-      className="rounded border border-error/40 bg-error/10 px-4 py-2 text-[12.5px] text-error"
+      className="rounded border border-error/40 bg-error/10 px-4 py-2 text-console-13 text-error"
     >
       {children}
     </p>
@@ -106,7 +132,7 @@ function Alert({ children }: { children: ReactNode }): ReactElement {
 
 const SKELETON = (
   <div aria-hidden className="flex animate-pulse flex-col gap-2">
-    <div className="h-[34px] w-20 rounded bg-surface-inset" />
+    <div className="h-8.5 w-20 rounded bg-surface-inset" />
     <div className="h-3 w-40 rounded bg-surface-inset" />
   </div>
 );
@@ -120,19 +146,20 @@ function CardBody({
 }): ReactElement {
   if (card.shape === 'count') return <CountBody card={card} names={names} />;
   if (card.shape === 'ratio') return <RatioBody card={card} />;
+  if (card.shape === 'score') return <ScoreBody card={card} />;
   return <CostPerBody card={card} />;
 }
 
 function Figure({ children }: { children: ReactNode }): ReactElement {
   return (
-    <div className="font-mono text-[34px] leading-none tabular-nums text-text-primary">
+    <div className="font-mono text-console-34 leading-none tabular-nums text-text-primary">
       {children}
     </div>
   );
 }
 
 function Line({ children }: { children: ReactNode }): ReactElement {
-  return <div className="text-[12px] text-text-tertiary">{children}</div>;
+  return <div className="text-console-12 text-text-tertiary">{children}</div>;
 }
 
 // "not recorded" read as a broken instrument; an empty window is what the records show.
@@ -144,6 +171,19 @@ const NOT_RECORDED = (
     <Line>{NO_RECORDS}</Line>
   </>
 );
+
+function ScoreBody({ card }: { card: ScoreCard }): ReactElement {
+  if (card.state === 'not_recorded') return NOT_RECORDED;
+  if (card.state === 'unavailable') return <Line>{card.reason}</Line>;
+  return (
+    <>
+      <Figure>{card.figure}</Figure>
+      <Line>
+        {card.statistic} of {formatNumber(card.n)} {card.n === 1 ? 'record' : 'records'}
+      </Line>
+    </>
+  );
+}
 
 function CountBody({
   card,
@@ -190,8 +230,8 @@ function RatioBody({ card }: { card: RatioCard }): ReactElement {
       )}
       <Line>
         {card.share === null
-          ? `${formatNumber(card.denominator)} ${card.denominatorLabel}`
-          : `${formatNumber(card.numerator)} of ${formatNumber(card.denominator)} ${card.denominatorLabel}`}
+          ? `${formatNumber(card.denominator)} ${card.denominatorLabel}`.trimEnd()
+          : `${formatNumber(card.numerator)} of ${formatNumber(card.denominator)} ${card.denominatorLabel}`.trimEnd()}
         {calibration?.state === 'calibrated'
           ? ` · ${calibration.label} ${calibration.caught.toString()} of ${calibration.of.toString()}`
           : null}
@@ -213,7 +253,7 @@ function Pill({ children, title }: { children: ReactNode; title?: string }): Rea
   return (
     <span
       title={title}
-      className="rounded border border-warning/40 bg-warning/10 px-1.5 py-0.5 text-[11px] text-warning"
+      className="rounded border border-warning/40 bg-warning/10 px-1.5 py-0.5 text-console-11 text-warning"
     >
       {children}
     </span>

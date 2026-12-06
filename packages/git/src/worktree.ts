@@ -11,6 +11,7 @@ import {
   resolveRepoProjectIdentity,
 } from '@archon/paths';
 import { execFileAsync } from './exec';
+import { waitOutGitLocks } from './lock-wait';
 import type { RepoPath, BranchName, WorktreePath, WorktreeInfo } from './types';
 import { toRepoPath, toBranchName, toWorktreePath } from './types';
 
@@ -74,7 +75,10 @@ function resolveOwnerRepo(
     // break docker-compose short-form volume specs (HOST:CONTAINER:OPT) (#1583).
     const parsed = parseOwnerRepo(codebaseName);
     if (parsed) return parsed;
-    getLog().warn({ codebaseName }, 'worktree.invalid_codebase_name_format');
+    // A bare name is how a repository with no remote is registered, so only a name
+    // that tried to be `owner/repo` (or carries ':' / '@') is worth a warning.
+    if (/[/:@]/.test(codebaseName))
+      getLog().warn({ codebaseName }, 'worktree.invalid_codebase_name_format');
   }
   if (isInsideArchonWorkspaces(repoPath)) {
     const parts = relative(resolve(getArchonWorkspacesPath()), resolve(repoPath)).split(/[/\\]/);
@@ -124,23 +128,6 @@ export function getWorktreeBase(
 }
 
 /**
- * Check if the worktree base for a given repo path is workspace-scoped.
- *
- * Kept for backward compatibility with callers outside this package; prefer
- * reading `layout` from `getWorktreeBase()` in new code. This helper is unaware
- * of `override.repoLocal`, so it does not reflect per-repo overrides — use
- * `getWorktreeBase(...).layout === 'workspace-scoped'` in override-aware code.
- *
- * @deprecated Use `getWorktreeBase(...).layout === 'workspace-scoped'` instead.
- *   This helper returned `false` for pre-workspace registered repos in the old
- *   two-layout model; in the current model every repo resolves to workspace-scoped
- *   when no override is set, so this always returns `true`.
- */
-export function isProjectScopedWorktreeBase(repoPath: RepoPath, codebaseName?: string): boolean {
-  return getWorktreeBase(repoPath, codebaseName).layout === 'workspace-scoped';
-}
-
-/**
  * Check if a worktree already exists at the given path.
  * A worktree is considered to exist if the directory and a .git entry
  * (file or directory) are both present. Does not validate .git contents.
@@ -179,6 +166,27 @@ export async function worktreeExists(worktreePath: WorktreePath): Promise<boolea
 }
 
 /**
+ * How long a worktree list waits out another `git worktree add` on the same clone.
+ * That add writes its admin entry's files one at a time, and a list that reads the
+ * entry in between exits nonzero. Git completes the entry within milliseconds, while a
+ * failure that never clears should still be reported quickly.
+ */
+const WORKTREE_LIST_WAIT_MS = 1_000;
+
+/** Git's porcelain worktree listing for `repoPath`, read once no other writer is mid-entry. */
+async function readWorktreeListing(repoPath: RepoPath): Promise<string> {
+  const { stdout } = await waitOutGitLocks(
+    () =>
+      execFileAsync('git', ['-C', repoPath, 'worktree', 'list', '--porcelain', '-z'], {
+        timeout: 10000,
+      }),
+    { event: 'worktree_list', path: repoPath },
+    WORKTREE_LIST_WAIT_MS
+  );
+  return stdout;
+}
+
+/**
  * List worktrees on local branches for a repository.
  * Detached checkouts and symbolic HEAD refs outside refs/heads/ are excluded.
  * Returns array of {path, branch} objects parsed from git worktree list --porcelain
@@ -188,11 +196,7 @@ export async function worktreeExists(worktreePath: WorktreePath): Promise<boolea
  */
 export async function listWorktrees(repoPath: RepoPath): Promise<WorktreeInfo[]> {
   try {
-    const { stdout } = await execFileAsync(
-      'git',
-      ['-C', repoPath, 'worktree', 'list', '--porcelain', '-z'],
-      { timeout: 10000 }
-    );
+    const stdout = await readWorktreeListing(repoPath);
 
     const worktrees: WorktreeInfo[] = [];
     let currentPath = '';
@@ -210,6 +214,7 @@ export async function listWorktrees(repoPath: RepoPath): Promise<WorktreeInfo[]>
 
     return worktrees;
   } catch (error) {
+    // A not_repository failure is never retried, so it arrives here unwrapped.
     if (error instanceof GitFailure && error.kind === 'not_repository') return [];
     getLog().error({ repoPath, err: error }, 'worktree.list_failed');
     throw error;
@@ -598,11 +603,7 @@ export async function readWorktreeRegistration(
   repoPath: RepoPath,
   worktreePath: string
 ): Promise<{ lockReason: string | null } | null> {
-  const { stdout } = await execFileAsync(
-    'git',
-    ['-C', repoPath, 'worktree', 'list', '--porcelain', '-z'],
-    { timeout: 10000 }
-  );
+  const stdout = await readWorktreeListing(repoPath);
   const target = await resolveThroughExistingAncestor(worktreePath);
   // -z ends each field with NUL and each record with an extra NUL.
   for (const record of stdout.split('\0\0')) {

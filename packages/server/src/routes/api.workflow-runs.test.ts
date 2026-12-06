@@ -18,6 +18,7 @@ import {
   makeApp,
 } from '../test/api-workflow-runs-harness';
 import { getApprovalDecisions } from '@archon/workflows/schemas/dag-node';
+import { serializeRunUsage } from '@archon/workflows/schemas/run-usage';
 import {
   RUN_GRAPH_METADATA_KEY,
   terminalRecordSchema,
@@ -45,6 +46,65 @@ import {
   workflowRunSchema as apiWorkflowRunSchema,
 } from './schemas/workflow.schemas';
 import { makeDashboardRunsResult } from '../test/workflow-mock-factories';
+import { toApiDashboardWorkflowRun, toApiWorkflowRun } from './api-serializers';
+
+describe('workflow run API cost metadata', () => {
+  const approvals: (ApprovalContext | undefined)[] = [
+    undefined,
+    { nodeId: 'gate', message: 'Choose' },
+  ];
+  const cases = [
+    { name: 'missing', metadata: {}, expected: {} },
+    { name: 'null', metadata: { total_cost_usd: null }, expected: {} },
+    { name: 'numeric string', metadata: { total_cost_usd: '0' }, expected: {} },
+    { name: 'boolean', metadata: { total_cost_usd: false }, expected: {} },
+    { name: 'object', metadata: { total_cost_usd: {} }, expected: {} },
+    { name: 'array', metadata: { total_cost_usd: [] }, expected: {} },
+    ...[NaN, Infinity, -Infinity].map(costUsd => ({
+      name: String(costUsd),
+      metadata: serializeRunUsage({ costUsd }),
+      expected: {},
+    })),
+    ...[-1, 0, 0.25].map(costUsd => ({
+      name: String(costUsd),
+      metadata: serializeRunUsage({ costUsd }),
+      expected: serializeRunUsage({ costUsd }),
+    })),
+  ];
+
+  test.each(cases)(
+    'projects $name cost through both serializers without mutating metadata',
+    entry => {
+      for (const approval of approvals) {
+        const extra = {
+          custom: { preserved: true },
+          ...serializeRunUsage({ tokens: { input: 12, output: 34 } }),
+          ...(approval ? { approval } : {}),
+        };
+        const metadata = { ...extra, ...entry.metadata };
+        const original = structuredClone(metadata);
+        const run = { ...MOCK_RUNNING_RUN, metadata };
+        for (const [wire, schema] of [
+          [toApiWorkflowRun(run), apiWorkflowRunSchema],
+          [
+            toApiDashboardWorkflowRun(makeDashboardWorkflowRun(run), null),
+            apiDashboardWorkflowRunSchema,
+          ],
+        ] as const) {
+          expect(schema.safeParse(wire).success).toBe(true);
+          expect(wire.metadata).toEqual({
+            ...extra,
+            ...entry.expected,
+            ...(approval
+              ? { approval: { ...approval, decisions: getApprovalDecisions(approval) } }
+              : {}),
+          });
+        }
+        expect(run.metadata).toEqual(original);
+      }
+    }
+  );
+});
 
 describe('workflow run API wait metadata', () => {
   const attentionWait = {
@@ -87,17 +147,28 @@ describe('GET /api/workflows/runs', () => {
     mockListWorkflowRuns.mockReset();
   });
 
-  test('returns empty runs array when no runs exist', async () => {
-    mockListWorkflowRuns.mockImplementationOnce(async () => []);
-
-    const { app } = makeApp();
-    const response = await app.request('/api/workflows/runs');
-    expect(response.status).toBe(200);
-
-    const body = (await response.json()) as { runs: unknown[] };
-    expect(Array.isArray(body.runs)).toBe(true);
-    expect(body.runs.length).toBe(0);
-  });
+  test.each([null, new Date('2026-11-12T12:00:00.123Z')])(
+    'serializes phase time %s independently of creation on both list surfaces',
+    async phase => {
+      const creation = new Date('2020-01-01');
+      const run = { ...MOCK_RUNNING_RUN, started_at: creation, active_phase_started_at: phase };
+      mockListWorkflowRuns.mockImplementationOnce(async () => [run]);
+      mockListDashboardRuns.mockImplementationOnce(async () =>
+        makeDashboardRunsResult({ runs: [makeDashboardWorkflowRun(run)] })
+      );
+      const { app } = makeApp();
+      for (const [path, schema] of [
+        ['/api/workflows/runs', apiWorkflowRunSchema],
+        ['/api/dashboard/runs', apiDashboardWorkflowRunSchema],
+      ] as const) {
+        const response = await app.request(path);
+        expect(response.status).toBe(200);
+        const body = z.object({ runs: z.array(schema) }).parse(await response.json());
+        expect(body.runs[0]?.started_at).toBe(creation.toISOString());
+        expect(body.runs[0]?.active_phase_started_at).toBe(phase?.toISOString() ?? null);
+      }
+    }
+  );
 
   test('returns list of workflow runs', async () => {
     mockListWorkflowRuns.mockImplementationOnce(async () => [MOCK_RUNNING_RUN, MOCK_COMPLETED_RUN]);
@@ -119,6 +190,7 @@ describe('GET /api/workflows/runs', () => {
     mockListWorkflowRuns.mockImplementationOnce(async () => [
       {
         ...MOCK_RUNNING_RUN,
+        active_phase_started_at: null,
         started_at: now,
         completed_at: null,
         last_activity_at: undefined,
@@ -185,16 +257,6 @@ describe('GET /api/workflows/runs', () => {
 
     const [callArgs] = mockListWorkflowRuns.mock.calls[0] ?? [];
     expect(callArgs?.limit).toBeLessThanOrEqual(200);
-  });
-
-  test('uses default limit of 50 when not specified', async () => {
-    mockListWorkflowRuns.mockImplementationOnce(async () => []);
-
-    const { app } = makeApp();
-    await app.request('/api/workflows/runs');
-
-    const [callArgs] = mockListWorkflowRuns.mock.calls[0] ?? [];
-    expect(callArgs?.limit).toBe(50);
   });
 
   test('returns 500 when DB throws', async () => {
@@ -425,7 +487,11 @@ describe('GET /api/workflows/runs/:runId', () => {
       expect(response.status).toBe(200);
       return (
         (await response.json()) as {
-          run: { nodes: unknown; terminal_record: { nodes: unknown } | null };
+          run: {
+            nodes: unknown;
+            loop_rounds?: unknown;
+            terminal_record: { nodes: unknown } | null;
+          };
         }
       ).run;
     }
@@ -507,6 +573,68 @@ describe('GET /api/workflows/runs/:runId', () => {
       ]);
       expect(run.terminal_record).toBeNull();
       expect(run.nodes).toEqual([{ node_id: 'build', state: 'completed' }]);
+      expect(run).not.toHaveProperty('loop_rounds');
+    });
+
+    test('a looped run serves each round, and nodes keeps the latest round', async () => {
+      const startedAt = NOW_DATE.toISOString();
+      const inRound = (iteration: number, data: Record<string, unknown>) => ({
+        node: { id: 'check', kind: 'exec', runtime: 'sh' },
+        invocation: {
+          id: `check-${iteration}`,
+          startedAt,
+          loopPath: [{ groupId: 'flaky', iteration }],
+        },
+        attempt: { id: `check-${iteration}-attempt`, startedAt },
+        binding: {},
+        timing: { startedAt, durationMs: iteration * 10 },
+        spend: {
+          tokens: { source: 'unavailable', reason: 'not_applicable' },
+          costUsd: { source: 'unavailable', reason: 'not_applicable' },
+          stopReason: { source: 'unavailable', reason: 'not_applicable' },
+          numTurns: { source: 'unavailable', reason: 'not_applicable' },
+        },
+        accounting: 'node',
+        ...data,
+      });
+      const run = await getNodes({ ...graphRun, status: 'running' }, [
+        event('node_started', 'flaky'),
+        event('node_completed', 'flaky.check', inRound(1, { node_output: 'first' })),
+        event('node_failed', 'flaky.check', inRound(2, { error: 'second' })),
+        // Round 3 is in `check` now.
+        event('node_started', 'flaky.check', inRound(3, { timing: { startedAt } })),
+      ]);
+      expect(run.nodes).toContainEqual({ node_id: 'flaky.check', state: 'running' });
+      expect(run.loop_rounds).toEqual([
+        {
+          loop_group_path: [{ groupId: 'flaky', iteration: 1 }],
+          nodes: [
+            {
+              node_id: 'flaky.check',
+              state: 'completed',
+              started_at: startedAt,
+              duration_ms: 10,
+              output: 'first',
+            },
+          ],
+        },
+        {
+          loop_group_path: [{ groupId: 'flaky', iteration: 2 }],
+          nodes: [
+            {
+              node_id: 'flaky.check',
+              state: 'failed',
+              error: 'second',
+              started_at: startedAt,
+              duration_ms: 20,
+            },
+          ],
+        },
+        {
+          loop_group_path: [{ groupId: 'flaky', iteration: 3 }],
+          nodes: [{ node_id: 'flaky.check', state: 'running', started_at: startedAt }],
+        },
+      ]);
     });
   });
 

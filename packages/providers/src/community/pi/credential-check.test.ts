@@ -6,8 +6,10 @@ import { trackTempRoots } from '@archon/paths/test-utils';
 import { checkCredentialStatuses } from '@archon/provider-contract/conformance';
 import { resolvePiAuth } from './auth';
 import { PiProvider } from './provider';
+import * as sdkSetup from './sdk-setup';
 import { ModelRuntime } from '@earendil-works/pi-coding-agent';
 import { ModelsError } from '@earendil-works/pi-ai';
+import * as bunOAuth from '@earendil-works/pi-ai/bun-oauth';
 
 const trackTempRoot = trackTempRoots();
 const secret = 'planted-pi-credential';
@@ -17,6 +19,7 @@ const keys = [
   'ANTHROPIC_OAUTH_TOKEN',
   'ANTHROPIC_AUTH_TOKEN',
   'ANTHROPIC_FEDERATION_RULE_ID',
+  'XAI_API_KEY',
   'PI_FIXTURE_TOKEN',
   'PI_HOST_ONLY_KEY',
   'PI_CONFIG_ONLY_KEY',
@@ -95,6 +98,86 @@ describe('Pi native credentials', () => {
       await new PiProvider().checkCredential({ env: {}, signal: new AbortController().signal })
     ).toEqual({ state: 'usable', source: 'native' });
   });
+  test.each([
+    ['anthropic', 'anthropic/claude-sonnet-4-6'],
+    ['xai', 'xai/grok-4.3'],
+  ])(
+    'a login check for %s finishes OAuth registration before reading a stored grant',
+    async (provider, model) => {
+      sdkSetup.resetOAuthFlowRegistrationForTest();
+      writeFileSync(
+        join(root, 'auth.json'),
+        JSON.stringify({
+          [provider]: {
+            type: 'oauth',
+            access: secret,
+            refresh: 'refresh-token',
+            expires: Date.now() + 3_600_000,
+          },
+        })
+      );
+      // ensurePiOAuthFlowsRegistered swallows a failed registration, and source
+      // mode can still load the flow without it, so a usable status alone does
+      // not prove registration worked. Watch the bundled loaders get registered.
+      const realRegisterFlows = bunOAuth.registerBunOAuthFlows;
+      const registerFlows = spyOn(bunOAuth, 'registerBunOAuthFlows').mockImplementation(() =>
+        realRegisterFlows()
+      );
+      // Hold the registration promise open. create() is the first read of the
+      // stored grant, so it must not start until that promise settles.
+      let releaseRegistration = (): void => {};
+      const gate = new Promise<void>(resolve => {
+        releaseRegistration = resolve;
+      });
+      let registrationStarted = (): void => {};
+      const started = new Promise<void>(resolve => {
+        registrationStarted = resolve;
+      });
+      let registration: Promise<void> | undefined;
+      const realRegister = sdkSetup.ensurePiOAuthFlowsRegistered;
+      const register = spyOn(sdkSetup, 'ensurePiOAuthFlowsRegistered').mockImplementation(() => {
+        registration = realRegister();
+        registrationStarted();
+        return registration.then(() => gate);
+      });
+      // Record whether the gate was open at each create() call, so the ordering
+      // check holds however fast registration settles.
+      let released = false;
+      const createdAfterRelease: boolean[] = [];
+      const realCreate = ModelRuntime.create.bind(ModelRuntime);
+      const create = spyOn(ModelRuntime, 'create').mockImplementation(options => {
+        createdAfterRelease.push(released);
+        return realCreate(options);
+      });
+      const status = check(model);
+      try {
+        await Promise.race([
+          started,
+          status.then(result => {
+            throw new Error(`check settled before OAuth registration: ${JSON.stringify(result)}`);
+          }),
+        ]);
+        await registration;
+        expect(registerFlows.mock.results).toEqual([{ type: 'return', value: undefined }]);
+        released = true;
+        releaseRegistration();
+        expect(await status).toEqual({ state: 'usable', source: 'native' });
+        expect(register).toHaveBeenCalledTimes(1);
+        expect(create).toHaveBeenCalled();
+        expect(createdAfterRelease).not.toContain(false);
+      } finally {
+        // Let the check finish before the spies come off, so it never runs
+        // against the real create() or a reset registration cache. The drain
+        // swallows its own error so it cannot mask a failed assertion above.
+        releaseRegistration();
+        await status.catch(() => undefined);
+        create.mockRestore();
+        register.mockRestore();
+        registerFlows.mockRestore();
+        sdkSetup.resetOAuthFlowRegistrationForTest();
+      }
+    }
+  );
   test('a request env key overrides a stored OAuth grant', async () => {
     writeFileSync(
       join(root, 'auth.json'),
@@ -505,27 +588,40 @@ describe('Pi native credentials', () => {
       expect(new Set(authorizations)).toEqual(new Set([`Bearer ${secret}`]));
     });
     test('the check and a turn resolve a models.json ${VAR} alike from every env source', async () => {
-      // Every request, assistant config and host assignment of each variable: absent,
+      // One variable takes every request, assistant config and host assignment: absent,
       // empty, or a value naming its source, so the key a turn sends shows which one won.
+      // Each variable resolves on its own, so two variables only need to show the key joins
+      // them: each comes from one source, or none.
       const sources = ['request', 'config', 'host'] as const;
+      type Envs = Record<(typeof sources)[number], Record<string, string>>;
+      const singleVariable = Array.from({ length: 3 ** sources.length }, (_, combo) => {
+        const env: Envs = { request: {}, config: {}, host: {} };
+        sources.forEach((source, slot) => {
+          const choice = Math.floor(combo / 3 ** slot) % 3;
+          if (choice === 1) env[source].PI_A = '';
+          if (choice === 2) env[source].PI_A = `PI_A-${source}`;
+        });
+        return env;
+      });
+      const twoVariables = [undefined, ...sources].flatMap(a =>
+        [undefined, ...sources].map(b => {
+          const env: Envs = { request: {}, config: {}, host: {} };
+          if (a) env[a].PI_A = `PI_A-${a}`;
+          if (b) env[b].PI_B = `PI_B-${b}`;
+          return env;
+        })
+      );
       // The check reports only a state; the key it resolved is the last getAuth result.
       const getAuth = spyOn(ModelRuntime.prototype, 'getAuth');
       const mismatches: string[] = [];
       let cases = 0;
       try {
-        for (const vars of [['PI_A'], ['PI_A', 'PI_B']]) {
+        for (const [vars, envs] of [
+          [['PI_A'], singleVariable],
+          [['PI_A', 'PI_B'], twoVariables],
+        ] as const) {
           localProvider(vars.map(name => `\${${name}}`).join('-'));
-          const slots = vars.flatMap(name => sources.map(source => ({ name, source })));
-          for (let combo = 0; combo < 3 ** slots.length; combo++) {
-            const env = { request: {}, config: {}, host: {} } as Record<
-              (typeof sources)[number],
-              Record<string, string>
-            >;
-            slots.forEach(({ name, source }, slot) => {
-              const choice = Math.floor(combo / 3 ** slot) % 3;
-              if (choice === 1) env[source][name] = '';
-              if (choice === 2) env[source][name] = `${name}-${source}`;
-            });
+          for (const env of envs) {
             const setHost = (): void => {
               for (const name of vars) delete process.env[name];
               Object.assign(process.env, env.host);
@@ -563,9 +659,9 @@ describe('Pi native credentials', () => {
       } finally {
         getAuth.mockRestore();
       }
-      expect(cases).toBe(27 + 729);
+      expect(cases).toBe(27 + 16);
       expect(mismatches).toEqual([]);
-    }, 300_000);
+    });
     test('a stored auth.json key is not pinned when another provider check throws', async () => {
       localProvider(`!printf '${secret}-from-command'`);
       writeFileSync(

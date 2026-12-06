@@ -1,13 +1,15 @@
 import type { createProviderLimitDeadlineResolver } from '../executor-shared';
+import { nodeInvocationKey } from '../node-record-reader';
 import type { ContainerPauseBoundary } from './pause';
 import type { InteractionAdmission } from '../interaction-admission';
 import { newNodeInvocation, startNodeExecution } from '../node-execution';
 import { observeCheckout } from '../checkout-observation';
-import { buildAiNodeEnvironment } from '../exec-environment';
+import { buildAiNodeEnvironment, hostCliEnvironment } from '../exec-environment';
 import { isCheckoutGuarded } from './checkout-guard';
 import type { NodeExecutionResult } from '../node-record-serialization';
-import type { NodeExecutionRecord, NodeInvocation } from '../schemas/node-execution';
+import type { FanOutFrame, NodeExecutionRecord, NodeInvocation } from '../schemas/node-execution';
 import type { CheckoutObservation } from '../schemas/checkout-observation';
+import type { ReturnsCheckout } from '../run-result';
 import type { createRunToolCallAttention } from '../tool-call-attention';
 import type { WorkflowSourceRoots } from '../workflow-source';
 import type { WorkflowPack } from '../schemas/pack-settings';
@@ -24,7 +26,7 @@ import type {
   WorkflowNodeSession,
   WorkflowRun,
 } from '../schemas';
-import { isNodeContextResume, type NodeContext } from '../schemas';
+import { isNodeContextResume, isNodeContextSame, type NodeContext } from '../schemas';
 import type { DagResumeSnapshot, PersistedNodeOutput, PriorFailedNode } from '../store';
 import type { RunBudgetLedger } from '../run-budget';
 import type { ModelAliasPreset, ResolvedAiProfile, TierName } from '../model-validation';
@@ -63,6 +65,8 @@ export interface LayerNodeResult {
   nodeId: string;
   output: NodeExecutionResult;
   sessionProvider?: string;
+  /** The model the node resolved to, when it resolved one; recorded with its session. */
+  sessionModel?: string;
 }
 
 /**
@@ -74,6 +78,11 @@ export interface LayerNodeResult {
  */
 export interface PersistScope {
   key: string;
+  /**
+   * The run's workflow, captured when the scope opens. A loop_group body context names
+   * its group in `workflowName`, so rows are read and written under this name instead.
+   */
+  workflowName: string;
   sessionsAtStart: Promise<readonly WorkflowNodeSession[]>;
 }
 
@@ -144,6 +153,12 @@ export interface RunDerived {
   workflowLevelOptions: WorkflowLevelOptions;
   /** Cross-run session persistence for this run, or undefined to skip. */
   persistScope: PersistScope | undefined;
+  /**
+   * The run's item scope (`item:<item_id>`) that `context: same` nodes continue from and
+   * write to, or undefined when the run has no item or no node could use it. Forwarded
+   * unchanged into loop_group bodies and composed fan-out instances.
+   */
+  itemScope: PersistScope | undefined;
   /** Workflow-level default for per-node `persist_session` (opt-in). */
   workflowPersistSessions: boolean;
   /**
@@ -156,6 +171,13 @@ export interface RunDerived {
    * (which also run with `persistScope: undefined`).
    */
   scopeArtifactsDir: string | undefined;
+  /**
+   * The top-level `returns:` node, and the checkout sampled when it completed in this pass:
+   * what its result was given at (#5769). Undefined when the workflow declares no
+   * `returns:`. Shared by reference, so nested contexts inherit it; only the top-level
+   * DAG (empty `stepNamePrefix`) samples into it.
+   */
+  returnsCheckout?: ReturnsCheckout;
 }
 
 /**
@@ -205,12 +227,6 @@ export interface RunLayersContext extends RunInputs, RunDerived {
   /** Prior body outputs available to a loop-group iteration's `when:` conditions. */
   loopPrevOutputs?: ReadonlyMap<string, NodeOutput>;
   /**
-   * Awaited after a complete layer has been aggregated and before lifecycle status is
-   * observed. The top-level DAG uses this to durably capture authored run state at
-   * the first point it exists; loop_group bodies have no run-level hook.
-   */
-  afterLayer?: () => Promise<void>;
-  /**
    * Finish an already-claimed deterministic subgraph when a sibling pauses the parent.
    * Composed fan-out bodies set this after their durable start claim: load-time
    * validation proves they cannot create the pause themselves, and finishing the outer
@@ -232,6 +248,7 @@ export interface RunLayersContext extends RunInputs, RunDerived {
   /** Sequential-session threading cursor (mutated by runLayers). Provider-tagged so the
    *  session is only threaded into nodes that resolve to the SAME provider (#1992). */
   lastSequentialSession: SequentialSessionCursor | undefined;
+  getReportedBoundaryErrors: () => Promise<Set<string>>;
   /**
    * Provider/model conflicts already reported to the user this run, keyed
    * `declared|resolved|modelRef`. A conflict the author wrote once at workflow level is
@@ -249,6 +266,8 @@ export interface RunLayersContext extends RunInputs, RunDerived {
   stepNamePrefix: string;
   /** Complete runtime loop_group lineage for typed body artifacts; empty at top level. */
   loopGroupPath: NodeArtifactLoopFrame[];
+  /** The composed fan-out instances this walk runs in, outermost first; empty outside one. */
+  fanOutPath: readonly FanOutFrame[];
   /**
    * One {@link LoopBodyScope} per enclosing loop_group iteration, outermost first; empty
    * outside a loop_group body. Every body node template resolves its `$LOOP_PREV.*` and
@@ -288,7 +307,7 @@ export function beginExecution(
     checkoutStart?: CheckoutObservation;
   } = {}
 ): NodeExecutionRecord {
-  let invocation = ctx.nodeInvocation ?? newNodeInvocation(ctx.loopGroupPath);
+  let invocation = ctx.nodeInvocation ?? newWalkInvocation(ctx);
   if (options.checkoutStart !== undefined && invocation.checkoutStart === undefined) {
     invocation = { ...invocation, checkoutStart: options.checkoutStart };
   }
@@ -302,6 +321,19 @@ export function beginExecution(
   });
   ctx.currentExecution = execution;
   return execution;
+}
+
+/** A new invocation of a node in this walk, naming the loop frames and instances it runs in. */
+function newWalkInvocation(
+  ctx: Pick<RunLayersContext, 'loopGroupPath' | 'fanOutPath'>
+): NodeInvocation {
+  return { ...newNodeInvocation(ctx.loopGroupPath), fanOutPath: [...ctx.fanOutPath] };
+}
+
+/** The invocation a node of this walk runs under: one a prior pass left unfinished, or new. */
+export function walkInvocation(ctx: RunLayersContext, nodeId: string): NodeInvocation {
+  const key = nodeInvocationKey(ctx.stepNamePrefix + nodeId, ctx.loopGroupPath);
+  return ctx.unfinishedInvocations?.get(key)?.invocation ?? newWalkInvocation(ctx);
 }
 
 /**
@@ -322,7 +354,7 @@ export function aiNodeEnvironment(
 ): Record<string, string> {
   return buildAiNodeEnvironment(
     execution,
-    ctx.execContext.kind === 'host' ? process.env.ARCHON_CLI_COMMAND : undefined,
+    hostCliEnvironment(ctx.execContext, ctx.config.envVars ?? {}),
     // Fork: a `mutates_checkout: false` agent runs with Python bytecode caches off.
     node !== undefined && isCheckoutGuarded(node)
   );
@@ -351,13 +383,14 @@ export function sessionCheckpoint(
 }
 
 /**
- * A loop_group body node that resumes a source outside its own body owns a private
- * session cursor continued across iterations. A same-body source is forked afresh in
- * every iteration, so its consumer never owns a cursor.
+ * A loop_group body node owns a private session cursor continued across iterations when
+ * it resumes a source outside its own body, or declares `context: same`. A same-body
+ * source is forked afresh in every iteration, so its consumer never owns a cursor.
  */
 export function ownsBodySessionCursor(
   node: { context?: NodeContext },
   bodyNodeIds: ReadonlySet<string>
 ): boolean {
+  if (isNodeContextSame(node.context)) return true;
   return isNodeContextResume(node.context) && !bodyNodeIds.has(node.context.resume);
 }

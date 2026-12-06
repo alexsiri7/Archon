@@ -1,5 +1,6 @@
 import {
   DEFERRED_NODE_USAGE_EVENT_TYPE,
+  NODE_EXECUTION_EVENT_TYPES,
   type SerializedDeferredNodeUsageEvent,
   type SerializedNodeEvent,
 } from '../node-record-serialization';
@@ -8,15 +9,12 @@ import {
   RUN_BUDGET_WORK_UNIT_EVENT_TYPE,
   type RunBudgetWorkUnitEvent,
 } from '../run-budget';
+import type { ProviderEvent } from '@archon/provider-contract';
 import { TERMINAL_RUN_EVENT_TYPES } from '../schemas/workflow-run';
 import { WORKTREE_SETUP_EVENT_TYPES } from '../schemas/worktree-setup';
 
 export const NODE_LIFECYCLE_EVENT_TYPES = [
-  'node_started',
-  'node_suspended',
-  'node_completed',
-  'node_failed',
-  'node_skipped',
+  ...Object.values(NODE_EXECUTION_EVENT_TYPES),
   'node_skipped_prior_success',
 ] as const;
 
@@ -80,6 +78,9 @@ export const WORKFLOW_EVENT_TYPES = [
   'workflow.checkout_shared',
   ...DURABLE_WORKFLOW_EVENT_TYPES,
   'node_retry_scheduled',
+  // One per call of a tool an agent node declares under `tools:`. A record of the call,
+  // not node state: resume does not read it.
+  'script_tool_call',
   'loop_iteration_started',
   'loop_iteration_completed',
   'loop_iteration_failed',
@@ -106,6 +107,14 @@ export const WORKFLOW_EVENT_TYPES = [
   // occurrence, the keys set and unset, and the revision it produced; the row's
   // timestamp is when.
   'attention_labeled',
+  // An ask a completed run left was answered or withdrawn (`schemas/item-ask.ts`). Written
+  // on the run that left it, after that run completed; `data` carries the ask's id, the
+  // surface (`via`), who (`by`, `fromRun`) and, for an answer, the answer.
+  'ask_answered',
+  'ask_withdrawn',
+  // The last open ask of a run's set closed. Written once, on the run that left the set;
+  // `data` counts the asks `answered` and `withdrawn`, so `answered: 0` means none was.
+  'asks_settled',
   'wait_completed',
   'wait_expired',
   'quota_resume_scheduled',
@@ -116,8 +125,17 @@ export const WORKFLOW_EVENT_TYPES = [
   // paused instead of failed. `data` carries `node_id`, `path` (when known), `error` and
   // `retry_at`; any host that can read the source continues it.
   'source_released',
+  // An operator's pause request took effect at a node boundary: the run moved from running
+  // to paused in the same transaction. `data` carries `requested` (who asked, through
+  // which surface, when) and `paused_at`.
+  'operator_paused',
   'workflow_artifact',
   'integration_operation',
+  // A run on an item ended while the item's change had no merge on record, and the engine
+  // read the forge for its merge (`observeItemMerge`). `data` carries the `change` and the
+  // `outcome`: what `recordForgeMerge` wrote, or `unobserved` with the `reason` nothing
+  // was. A change the forge reports open or closed unmerged writes no event.
+  'item_merge_observed',
   'node_session_resumed',
   // A persisted session the node did not continue because its provider cannot fork it;
   // continuing in place could put two runs into one provider conversation (#2667).
@@ -134,9 +152,7 @@ export const WORKFLOW_EVENT_TYPES = [
   'writeback_requested',
   'writeback_applied',
   'writeback_discarded',
-  // File-presence gate (#2230): `evidence_policy.required` was set but its
-  // conventional `$ARTIFACTS_DIR/evidence.json` marker was absent at completion.
-  // Data carries the expected path; the legacy event name is a persisted contract.
+  // Retired with `evidence_policy` (#5630). Nothing writes it; stored rows still hold it.
   'evidence_validation_failed',
   // #2814 — the run budget refused new work, or a spend-limited run's spend could
   // not be measured. `data` carries the reason, refused node, limits and consumption.
@@ -158,6 +174,13 @@ export const WORKFLOW_EVENT_TYPES = [
   // `data.notice` is the composed message; absence means not deprecated OR the run
   // predates this event type.
   'workflow_deprecation_notice',
+  // A notice a node of the run emitted (`workflow notice`): something the run did that
+  // nobody has to act on. `data` is `workflowNoticeDataSchema`: `text`, `labels` and the
+  // emitting `node`; the row's timestamp is when. Never pauses the run.
+  'workflow_notice',
+  // The engine sent a stalled session a message, or found its provider cannot take one.
+  // `data` is `stallMessageEventDataSchema` (`schemas/workflow-event.ts`).
+  'stall_message',
   // #2512 — audit snapshot of a composed fan-out's ordered instance set (identity +
   // item per ordinal), written before the first instance schedules.
   'fan_out_instances',
@@ -177,6 +200,22 @@ export const LEGACY_PROVIDER_EVENT_TYPES = [
 ] as const;
 
 export const PROVIDER_EVENT_ROW_TYPES = ['provider_event', ...LEGACY_PROVIDER_EVENT_TYPES] as const;
+
+/**
+ * The provider events run retention deletes from runs past `retention.days`
+ * (`IWorkflowStore.deleteRunEventsPastRetention`): `provider_event` rows whose event is
+ * streamed reply or reasoning text, or a heartbeat that only reset the idle watchdog. They
+ * are the high-volume part of a run's events, and the node's result is recorded apart.
+ * Each attempt's first event stays whatever its type, so a saved provider-history cursor keeps
+ * its place. Everything else is kept: provider tool calls, hooks, warnings and the rest of
+ * the transcript, legacy provider rows, every other row type, and any type added later. Add
+ * a type here only when nothing that reads an ended run needs it.
+ */
+export const DISPOSABLE_PROVIDER_EVENT_TYPES = [
+  'agent_message_chunk',
+  'agent_thought_chunk',
+  'heartbeat',
+] as const satisfies readonly ProviderEvent['type'][];
 
 export function isDurableWorkflowEventType(
   value: WorkflowEventType

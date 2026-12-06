@@ -153,6 +153,7 @@ CLAUDE_CODE_OAUTH_TOKEN=sk-ant-oat01-xxxxx
 | `DATABASE_URL` | unset (SQLite) | PostgreSQL connection string. |
 | `POSTGRES_PORT` | `5432` | Host port for the PostgreSQL container, bound to `127.0.0.1`. |
 | `LOG_LEVEL` | `info` | `fatal`, `error`, `warn`, `info`, `debug` or `trace`. |
+| `ARCHON_TRIGGER_HOST` | the container's host name | The [trigger host](/guides/workflow-triggers/) the server starts bindings for. A container's host name changes when it is recreated, which strands starts written for the old one, so set a fixed name when you use trigger bindings. |
 
 For the PostgreSQL container, use the service name as the host:
 
@@ -311,13 +312,12 @@ docker compose exec -u appuser -e HOME=/home/appuser app gh auth login
 Install plugins inside the running container, as `appuser` so the server owns the files:
 
 ```bash
-docker compose exec -u appuser app bun run cli plugin add coleam00/Archon/plugins/forge-github
 docker compose exec -u appuser app bun run cli plugin add Wirasm/archon-video
 ```
 
 `plugin update`, `plugin remove` and `plugin list` work the same way. Plugins live in `/.archon/plugins` on the data volume, so they survive restarts and rebuilds. See [Forge operations](/reference/forge/#install-the-github-plugin) and [Installed workflow packs](/guides/global-workflows/#installed-workflow-packs).
 
-The bundled SDLC workflows reach GitHub only through the forge plugin, so install forge-github v0.13.0 or later. The plugin looks for `GH_TOKEN`, then `GITHUB_TOKEN`, then the container's `gh` login. Your host's `gh` login is not visible inside the container. See [Use the forge path in the SDLC pack](/reference/forge/#use-the-forge-path-in-the-sdlc-pack).
+The bundled SDLC workflows reach GitHub only through the GitHub forge plugin. The image runs it from source, so it needs no install and always matches the image. The plugin looks for `GH_TOKEN`, then `GITHUB_TOKEN`, then the container's `gh` login. Your host's `gh` login is not visible inside the container. See [Use the forge path in the SDLC pack](/reference/forge/#use-the-forge-path-in-the-sdlc-pack).
 
 The image includes a verified Slack plugin outside the data volume. When `SLACK_BOT_TOKEN` is set, in the container environment or in `/.archon/.env`, the entrypoint installs it offline into `/.archon/plugins` before the server starts, and logs the release and commit. You don't run `plugin add` for Slack. Slack still needs both `SLACK_BOT_TOKEN` and `SLACK_APP_TOKEN` to connect; see [Slack](/adapters/slack/).
 

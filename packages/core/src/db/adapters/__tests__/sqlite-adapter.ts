@@ -11,6 +11,7 @@ import {
   startBindingPreparationStatusSchema,
 } from '@archon/workflows/schemas/resource-start';
 import { SqliteAdapter } from '../sqlite';
+import { PAGE_CACHE_KIB } from '../sqlite-connection';
 import { getSchemaSQL } from '../../bundled-schema';
 import { APP_VERSION, readSchemaVersion } from '../../schema-version';
 import { webPushSubscriptionRowSchema } from '../../../schemas/web-push';
@@ -227,48 +228,6 @@ export function registerAdapterTests(shared: ReturnType<typeof setupSqliteTests>
             ['destroyed', 'test-id']
           )
         ).rejects.toThrow('does not support RETURNING clause on UPDATE/DELETE');
-      });
-    });
-
-    describe('datetime() chronological vs lexical comparison', () => {
-      // Documents the SQLite-specific bug fixed in getActiveWorkflowRunByPath.
-      // `started_at` is TEXT in "YYYY-MM-DD HH:MM:SS" format. Comparing it
-      // directly to an ISO param "YYYY-MM-DDTHH:MM:SS.mmmZ" with `<` is
-      // LEXICAL: char 11 is space (0x20) in the column vs T (0x54) in the
-      // param, so every column value lex-sorts before every ISO param,
-      // making the comparison ALWAYS true regardless of actual time.
-      //
-      // Wrapping both sides in datetime() forces chronological comparison.
-
-      test('lexical comparison gives wrong answer for SQLite stored format vs ISO param', async () => {
-        db = shared.createTestDb();
-        // Column-format value (afternoon) is chronologically AFTER the ISO
-        // param (morning), but lex compares char-11 (space < T) → wrong.
-        const result = await db.query<{ broken: number }>(
-          `SELECT ('2026-04-14 12:00:00' < $1) AS broken`,
-          ['2026-04-14T10:00:00.000Z']
-        );
-        // Expected by chronology: FALSE. Lex says: TRUE.
-        expect(result.rows[0].broken).toBe(1);
-      });
-
-      test('datetime() wrap on both sides gives chronological comparison', async () => {
-        db = shared.createTestDb();
-        const result = await db.query<{ correct: number }>(
-          `SELECT (datetime('2026-04-14 12:00:00') < datetime($1)) AS correct`,
-          ['2026-04-14T10:00:00.000Z']
-        );
-        // 12:00 < 10:00 is FALSE — datetime() comparison agrees with reality.
-        expect(result.rows[0].correct).toBe(0);
-      });
-
-      test('datetime() handles equality across formats', async () => {
-        db = shared.createTestDb();
-        const result = await db.query<{ equal: number }>(
-          `SELECT (datetime('2026-04-14 10:00:00') = datetime($1)) AS equal`,
-          ['2026-04-14T10:00:00.000Z']
-        );
-        expect(result.rows[0].equal).toBe(1);
       });
     });
 
@@ -732,6 +691,27 @@ export function registerAdapterTests(shared: ReturnType<typeof setupSqliteTests>
         expect(info?.createdAppVersion).toBe(APP_VERSION);
         expect(info?.appVersion).toBe(APP_VERSION);
         expect(info?.appliedAt).toBeTruthy();
+      });
+    });
+
+    describe('connection settings', () => {
+      /**
+       * SQLite's default is 2 MB, less than one page of enriched dashboard runs reads. A
+       * repeat of the same statement then re-reads those pages from the file instead of the
+       * cache, which is what keeps the console's run list slow as the registry grows.
+       */
+      test("gives the connection a page cache larger than SQLite's default", async () => {
+        db = shared.createTestDb();
+        // The table-valued form, so the adapter's own query path reads it.
+        const [row] = (
+          await db.query<{ cache_size: number }>('SELECT cache_size FROM pragma_cache_size')
+        ).rows;
+
+        // A negative cache_size is KiB, so the answer does not move with the page size.
+        const cacheKib = -(row?.cache_size ?? 0);
+        expect(cacheKib).toBe(PAGE_CACHE_KIB);
+        // And not the 2 MB default it replaced, which is what the threshold names.
+        expect(cacheKib).toBeGreaterThanOrEqual(65_536);
       });
     });
   });

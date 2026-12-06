@@ -8,12 +8,13 @@
  * - Content blocks are typed via inline assertions for clarity
  *
  * Authentication:
- * - Credentials reach the subprocess via process.env (already cleaned by
- *   stripCwdEnv) PLUS any per-request `requestOptions.env` (per-user delivered
- *   keys/subscriptions), merged LAST so it wins. `buildProviderSubprocessEnv` does NOT
- *   filter tokens — the Claude wrapper logs which posture process.env shows (explicit
- *   token present vs not); the historical env-token allowlist was removed in
- *   #1067, so the log can read "global" while a per-request token authenticates.
+ * - Credentials reach the subprocess via process.env (host runs only, already
+ *   cleaned by stripCwdEnv) PLUS any per-request `requestOptions.env`, merged LAST.
+ *   A delivered per-user credential (`userCredentialEnvKeys`) replaces every
+ *   install-wide Claude credential. `buildRequestSubprocessEnv` logs
+ *   `claude.credential_input` from that final env: what Archon handed Claude Code,
+ *   not which source Claude Code then picks (its settings or a cloud backend can
+ *   still decide).
  * - CLAUDE_USE_GLOBAL_AUTH is an Archon-only boot sentinel (set for solo
  *   installs with no creds — see server/src/boot/claude-auth-posture.ts). The
  *   Claude CLI itself ignores it; it neither gates nor filters env here.
@@ -29,15 +30,20 @@
  *   `shouldPassNoEnvFile` for the implications on the `--no-env-file` flag.
  */
 import { buildProviderSubprocessEnv } from '@archon/provider-contract';
-import type { CredentialStatus, ProviderDiagnostics } from '@archon/provider-contract';
+import type {
+  CredentialStatus,
+  ProviderCredentialInput,
+  ProviderCredentialKey,
+  ProviderDiagnostics,
+} from '@archon/provider-contract';
 import {
   query,
   type Options,
   type HookCallback,
   type PostToolUseFailureHookInput,
   type PostToolUseHookInput,
-  type SDKUserMessage,
 } from '@anthropic-ai/claude-agent-sdk';
+import { createQueryInput } from './query-input';
 import type {
   IAgentProvider,
   SendQueryOptions,
@@ -58,12 +64,18 @@ import { createLogger } from '@archon/paths';
 import { withResumedOutcome, resumedOutcome } from '../shared/resumed';
 import { closeOpenToolCalls } from '../shared/tool-calls';
 import { diagnoseBinary } from '../shared/binary-diagnostics';
-import { buildPluginListCommand, readClaudePluginIds, withPluginScopeCheck } from './plugins';
+import {
+  buildPluginListCommand,
+  type PluginScope,
+  readClaudePluginInventory,
+  withPluginScopeCheck,
+} from './plugins';
 import type { SETTING_SOURCES } from '@archon/paths/skills';
 import { ClaudeFirstEventTimeoutError, thrownErrorChunks } from './failure';
-import { applyNodeConfig, isWorkflowNode } from './node-config';
+import { applyNodeConfig } from './node-config';
 import { requireMcpConnections } from '../mcp/readiness';
 import { streamClaudeMessages, type ToolResultEntry } from './stream';
+import { holdTurnEndWhileSubtasksRun, OpenSubtasks } from './structured-output-hold';
 
 /** Lazy-initialized logger (deferred so test mocks can intercept createLogger) */
 let cachedLog: ReturnType<typeof createLogger> | undefined;
@@ -78,48 +90,61 @@ function deliveredClaudeCredential(options: SendQueryOptions | undefined): strin
   );
 }
 
+/** Env inputs that can authenticate Claude Code; a delivered credential replaces them all. */
+const COMPETING_AUTH_KEYS = [
+  'ANTHROPIC_API_KEY',
+  'CLAUDE_API_KEY',
+  'CLAUDE_CODE_OAUTH_TOKEN',
+  'ANTHROPIC_AUTH_TOKEN',
+  'ANTHROPIC_CUSTOM_HEADERS',
+  'CLAUDE_CODE_API_KEY_HELPER_FD',
+  'CLAUDE_CODE_OAUTH_TOKEN_FILE_DESCRIPTOR',
+] as const satisfies readonly ProviderCredentialKey[];
+/** Env selectors that route Claude Code to a cloud backend; a delivered credential sets them to '0'. */
+const CLOUD_SELECTOR_KEYS = [
+  'CLAUDE_CODE_USE_BEDROCK',
+  'CLAUDE_CODE_USE_VERTEX',
+  'CLAUDE_CODE_USE_FOUNDRY',
+  'CLAUDE_CODE_USE_MANTLE',
+  'CLAUDE_CODE_USE_ANTHROPIC_AWS',
+  'CLAUDE_CODE_USE_ANTHROPIC_GOOGLE_CLOUD',
+] as const satisfies readonly ProviderCredentialKey[];
+
+/**
+ * Logs the credential input in the final subprocess env: key names only, never values.
+ * The fields are the contract's `ProviderCredentialInput`, so the event crosses the
+ * provider process boundary to the host log.
+ */
+function logCredentialInput(env: NodeJS.ProcessEnv, delivered: string | undefined): void {
+  // Names every forwarded key; which one Claude Code uses is its precedence, not Archon's.
+  const credentialKeys = delivered
+    ? [delivered]
+    : [...COMPETING_AUTH_KEYS, ...CLOUD_SELECTOR_KEYS].filter(key => env[key]);
+  const credentialInput: ProviderCredentialInput = delivered
+    ? 'delivered'
+    : credentialKeys.length > 0
+      ? 'forwarded'
+      : 'none';
+  getLog().info({ credentialInput, credentialKeys }, 'claude.credential_input');
+}
+
 export function buildRequestSubprocessEnv(
   requestOptions: SendQueryOptions | undefined
 ): NodeJS.ProcessEnv {
-  if (requestOptions?.execContext?.kind !== 'container') {
-    const authMode =
-      process.env.CLAUDE_CODE_OAUTH_TOKEN || process.env.CLAUDE_API_KEY ? 'explicit' : 'global';
-    getLog().info(
-      { authMode },
-      authMode === 'global' ? 'using_global_auth' : 'using_explicit_tokens'
-    );
-  }
   const env = buildProviderSubprocessEnv(requestOptions);
   const delivered = deliveredClaudeCredential(requestOptions);
   if (delivered) {
-    for (const key of [
-      'ANTHROPIC_API_KEY',
-      'CLAUDE_API_KEY',
-      'CLAUDE_CODE_OAUTH_TOKEN',
-      'ANTHROPIC_AUTH_TOKEN',
-      'ANTHROPIC_CUSTOM_HEADERS',
-      'CLAUDE_CODE_API_KEY_HELPER_FD',
-      'CLAUDE_CODE_OAUTH_TOKEN_FILE_DESCRIPTOR',
-    ])
-      delete env[key];
+    for (const key of COMPETING_AUTH_KEYS) delete env[key];
     env[delivered === 'CLAUDE_API_KEY' ? 'ANTHROPIC_API_KEY' : delivered] =
       requestOptions?.env?.[delivered];
-    for (const key of [
-      'CLAUDE_CODE_USE_BEDROCK',
-      'CLAUDE_CODE_USE_VERTEX',
-      'CLAUDE_CODE_USE_FOUNDRY',
-      'CLAUDE_CODE_USE_MANTLE',
-      'CLAUDE_CODE_USE_ANTHROPIC_AWS',
-      'CLAUDE_CODE_USE_ANTHROPIC_GOOGLE_CLOUD',
-    ]) {
-      env[key] = '0';
-    }
+    for (const key of CLOUD_SELECTOR_KEYS) env[key] = '0';
     // Native settings env otherwise overwrites the delivered identity.
     env.CLAUDE_CODE_PROVIDER_MANAGED_BY_HOST = '1';
   } else if (env.CLAUDE_API_KEY && !env.ANTHROPIC_API_KEY && !env.CLAUDE_CODE_OAUTH_TOKEN) {
     env.ANTHROPIC_API_KEY = env.CLAUDE_API_KEY;
     getLog().debug('claude.api_key_mirrored');
   }
+  logCredentialInput(env, delivered);
   // Without this, Claude Code reports some refusals to start (an invalid proxy URL, for
   // one) only on stderr and exits 1, which reads as a crashed process and is retried.
   // With it, every refusal with a known cause also ends in an error result carrying
@@ -288,6 +313,7 @@ function buildBaseClaudeOptions(
   controller: AbortController,
   stderrLines: string[],
   toolResultQueue: ToolResultEntry[],
+  openSubtasks: OpenSubtasks,
   env: NodeJS.ProcessEnv,
   cliPath: string | undefined,
   settingSources: (typeof SETTING_SOURCES)[number][]
@@ -351,7 +377,12 @@ function buildBaseClaudeOptions(
     // enables (`hook_progress`) falls through — it is only emitted for
     // async hooks, which Archon does not register today.
     includeHookEvents: true,
-    hooks: buildToolCaptureHooks(toolResultQueue),
+    hooks: {
+      ...buildToolCaptureHooks(toolResultQueue),
+      ...(requestOptions?.outputFormat !== undefined
+        ? { Stop: [holdTurnEndWhileSubtasksRun(openSubtasks)] }
+        : {}),
+    },
     stderr: (data: string): void => {
       const output = data.trim();
       if (!output) return;
@@ -430,23 +461,34 @@ function buildToolCaptureHooks(toolResultQueue: ToolResultEntry[]): Options['hoo
   };
 }
 
-/** The per-query state the SDK options write into. */
+/** The per-query state the SDK options write into or read. */
 interface QueryRun {
   controller: AbortController;
   stderrLines: string[];
   toolResultQueue: ToolResultEntry[];
+  openSubtasks: OpenSubtasks;
 }
 
 /**
  * The SDK options for one query: base options, the node's config, delivered
  * credentials, native tools and the resume target. Yields the node config's warnings.
+ * Returns the plugin scope the session must be checked against when the node
+ * config applied one (a workflow node).
  */
 async function* buildQueryOptions(
   cwd: string,
   resumeSessionId: string | undefined,
   requestOptions: SendQueryOptions | undefined,
   run: QueryRun
-): AsyncGenerator<MessageChunk, { options: Options; env: NodeJS.ProcessEnv; mcpNames: string[] }> {
+): AsyncGenerator<
+  MessageChunk,
+  {
+    options: Options;
+    env: NodeJS.ProcessEnv;
+    mcpNames: string[];
+    pluginScope: PluginScope | undefined;
+  }
+> {
   const isContainerRun = requestOptions?.execContext?.kind === 'container';
   const assistantDefaults = parseClaudeConfig(requestOptions?.assistantConfig ?? {});
 
@@ -474,11 +516,13 @@ async function* buildQueryOptions(
     run.controller,
     run.stderrLines,
     run.toolResultQueue,
+    run.openSubtasks,
     env,
     resolvedCliPath,
     [...settingSources]
   );
 
+  let pluginScope: PluginScope | undefined;
   if (requestOptions?.nodeConfig) {
     const skillSearch = {
       env,
@@ -486,13 +530,13 @@ async function* buildQueryOptions(
       includeUser: !isContainerRun && settingSources.includes('user'),
       isContainer: isContainerRun,
     };
-    const nodeConfigWarnings = await applyNodeConfig(
+    const applied = await applyNodeConfig(
       options,
       requestOptions.nodeConfig,
       cwd,
       skillSearch,
       () =>
-        readClaudePluginIds(
+        readClaudePluginInventory(
           buildPluginListCommand({
             cliPath: resolvedCliPath,
             cwd,
@@ -501,7 +545,8 @@ async function* buildQueryOptions(
           })
         )
     );
-    for (const warning of nodeConfigWarnings) {
+    pluginScope = applied.pluginScope;
+    for (const warning of applied.warnings) {
       yield { type: 'warning', ...warning };
     }
   }
@@ -525,7 +570,7 @@ async function* buildQueryOptions(
     registerNativeTools(options, requestOptions.nativeTools);
   }
   setResumeTarget(options, cwd, resumeSessionId, requestOptions?.forkSession);
-  return { options, env, mcpNames };
+  return { options, env, mcpNames, pluginScope };
 }
 
 /**
@@ -557,45 +602,6 @@ function setResumeTarget(
   } else {
     getLog().debug({ cwd }, 'starting_new_session');
   }
-}
-
-function trackSubtask(
-  openSubtaskIds: Set<string>,
-  chunk: Extract<MessageChunk, { type: 'subtask' }>
-): void {
-  if (chunk.status === 'started' || chunk.status === 'running') openSubtaskIds.add(chunk.taskId);
-  else openSubtaskIds.delete(chunk.taskId);
-}
-
-function createQueryInput(
-  prompt: string,
-  resumeSessionId: string | undefined,
-  signal: AbortSignal
-): {
-  messages: AsyncGenerator<SDKUserMessage>;
-  admit: () => void;
-  close: () => void;
-} {
-  const admission = Promise.withResolvers<boolean>();
-  const closed = Promise.withResolvers<void>();
-  async function* messages(): AsyncGenerator<SDKUserMessage> {
-    if (!(await admission.promise) || signal.aborted) return;
-    yield {
-      type: 'user',
-      message: { role: 'user', content: prompt },
-      parent_tool_use_id: null,
-      session_id: resumeSessionId ?? '',
-    };
-    await closed.promise;
-  }
-  return {
-    messages: messages(),
-    admit: () => admission.resolve(true),
-    close: () => {
-      admission.resolve(false);
-      closed.resolve();
-    },
-  };
 }
 
 /**
@@ -696,14 +702,14 @@ export class ClaudeProvider implements IAgentProvider {
     let resultReported = false;
     let closeInput: (() => void) | undefined;
     let preparedQuery: ReturnType<typeof query> | undefined;
-    const openSubtaskIds = new Set<string>();
+    const openSubtasks = new OpenSubtasks();
 
     try {
       if (requestOptions?.abortSignal?.aborted) {
         throw new Error('Query aborted');
       }
       const toolResultQueue: ToolResultEntry[] = [];
-      const { options, env, mcpNames } = yield* buildQueryOptions(
+      const { options, env, mcpNames, pluginScope } = yield* buildQueryOptions(
         cwd,
         resumeSessionId,
         requestOptions,
@@ -711,10 +717,16 @@ export class ClaudeProvider implements IAgentProvider {
           controller,
           stderrLines,
           toolResultQueue,
+          openSubtasks,
         }
       );
 
-      const input = createQueryInput(prompt, resumeSessionId, controller.signal);
+      const input = createQueryInput(
+        prompt,
+        resumeSessionId,
+        controller.signal,
+        requestOptions?.turnMessages
+      );
       closeInput = input.close;
       controller.signal.addEventListener('abort', closeInput, { once: true });
       const spendBaseline = await readSessionSpendBaseline(resumeSessionId, {
@@ -735,10 +747,9 @@ export class ClaudeProvider implements IAgentProvider {
         yield* awaitMcpReadiness(rawEvents, mcpNames, controller, firstEventTimeoutMs, diagnostics);
       }
       input.admit();
-      const nodeConfig = requestOptions?.nodeConfig;
       const events = withFirstMessageTimeout(
-        isWorkflowNode(nodeConfig)
-          ? withPluginScopeCheck(rawEvents, nodeConfig.plugins ?? [])
+        pluginScope
+          ? withPluginScopeCheck(rawEvents, pluginScope, requestOptions?.nodeConfig?.nodeId)
           : rawEvents,
         controller,
         firstEventTimeoutMs,
@@ -763,7 +774,7 @@ export class ClaudeProvider implements IAgentProvider {
           isContainerRun,
         });
         if (chunk.type === 'result') resultReported = true;
-        else if (chunk.type === 'subtask') trackSubtask(openSubtaskIds, chunk);
+        else if (chunk.type === 'subtask') openSubtasks.track(chunk);
         yield chunk;
       }
     } catch (error) {
@@ -773,7 +784,7 @@ export class ClaudeProvider implements IAgentProvider {
         stderr: stderrLines.join('\n'),
         hostCwd,
         resultReported,
-        subtasksOpen: openSubtaskIds.size > 0,
+        subtasksOpen: openSubtasks.size > 0,
       });
     } finally {
       closeInput?.();

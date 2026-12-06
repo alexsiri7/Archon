@@ -1,3 +1,5 @@
+import { formatSkipCause } from '../../../skip-cause';
+import { boundaryIdComponent } from '../../../include/inline';
 import { foldDagResumeSnapshot } from '../../../dag-resume-snapshot';
 import { attemptSpend } from '../../../run-budget';
 import { nodeInvocationKey } from '../../../node-record-reader';
@@ -20,13 +22,14 @@ import { planGraph } from '../../../graph-plan';
 import type { DagResumeSnapshot, PersistedNodeOutput } from '../../../store';
 import { getWorkflowEventEmitter } from '../../../event-emitter';
 import { TerminalStatusWriteError } from '../../../terminal-status-write';
-import type { IncludeCommandContent } from '../../../compiled-command';
+import { readComposedMeta, type IncludeCommandContent } from '../../../compiled-command';
 import type { FanOutInstanceSnapshot } from '../../../fan-out-identity';
 import { logWorkflowEvent } from '../../../logger';
 import { aggregateProviderFailure, rootFailures } from '../../../executor-shared';
 import { getLog } from '../../log';
 import { runLayers } from '../../run-layers';
 import { RunSourceUnreadableError } from '../../node-source';
+import type { UnknownOutcome } from '../../../unknown-outcome';
 import { sumReportedCost, sumFanOutTokens } from '../../usage';
 import { type RunLayersContext } from '../../run-context';
 import { expandComposeInstance } from './compose-fan-out-expansion';
@@ -52,6 +55,8 @@ export interface ComposeInstanceScope {
   node: ComposeFanOutNode;
   fanOutScopeName: string;
   resumeSnapshot: DagResumeSnapshot;
+  /** The run's unknown outcomes, read once for the pass (`readUnknownOutcomes`). */
+  unknownOutcomes: readonly UnknownOutcome[];
   definition: ResolvedWorkflow;
   commandContents: ReadonlyMap<string, IncludeCommandContent>;
 }
@@ -203,6 +208,7 @@ function instanceRunContext(
     configuredCommandFolder: ctx.configuredCommandFolder,
     issueContext: ctx.issueContext,
     persistScope: ctx.persistScope,
+    itemScope: ctx.itemScope,
     workflowPersistSessions: ctx.workflowPersistSessions,
     scopeArtifactsDir: undefined,
     // Runtime cardinality changes only the deterministic instance prefix; the body
@@ -212,12 +218,17 @@ function instanceRunContext(
     priorCompletedNodes: threaded.priorNodes,
     claimedWorkPausePolicy: 'finish_through_parent_pause',
     lastSequentialSession: undefined,
+    getReportedBoundaryErrors: ctx.getReportedBoundaryErrors,
     warnedProviderConflicts: ctx.warnedProviderConflicts,
     totalCostUsd: undefined,
     totalTokens: undefined,
     totalTokensUnknown: false,
     stepNamePrefix: instance.stepNamePrefix,
     loopGroupPath: ctx.loopGroupPath,
+    fanOutPath: [
+      ...ctx.fanOutPath,
+      { scope: instance.scope.fanOutScopeName, identity: instance.snapshot.identity },
+    ],
     // A composed instance is its own workflow: its prompts never took the enclosing
     // loop's substitution pass, so its command bodies don't either.
     loopBodyScopes: [],
@@ -345,6 +356,25 @@ async function recordInstanceTerminal(
   return outcome;
 }
 
+function blockingBoundaryError(primarySink: string, ctx: RunLayersContext): string | undefined {
+  const nodes = new Map(ctx.layers.flat().map(node => [node.id, node]));
+  const pending = [primarySink];
+  const visited = new Set<string>();
+  for (const id of pending) {
+    if (visited.has(id)) continue;
+    visited.add(id);
+    const output = ctx.nodeOutputs.get(id);
+    if (output?.state !== 'skipped') continue;
+    if (output.cause.kind === 'condition_parse_error' && output.cause.boundary !== undefined) {
+      return formatSkipCause(output.cause);
+    }
+    if (output.cause.kind === 'upstream_skipped') {
+      pending.push(output.cause.origin, ...(nodes.get(id)?.depends_on ?? []));
+    }
+  }
+  return undefined;
+}
+
 /** Reduce a finished body run to the instance outcome, storing its terminal record. */
 async function settleInstance(
   instance: InstanceRun,
@@ -390,6 +420,15 @@ async function settleInstance(
   // deterministic instance finishes through a sibling's pause and reaches its sink.
   // Surface any remaining incompleteness rather than treating absent output as success.
   const terminal = instanceCtx.nodeOutputs.get(primarySink);
+  const error = blockingBoundaryError(primarySink, instanceCtx);
+  if (error !== undefined) {
+    return recordInstanceTerminal(
+      instance,
+      { status: 'failed', output: '', error, ...instanceUsage },
+      { status: 'failed', error, failureKind: 'child_failed' },
+      'failed and its terminal state could not be stored'
+    );
+  }
   if (terminal?.state !== 'completed') {
     return {
       status: 'ambiguous',
@@ -417,6 +456,34 @@ async function settleInstance(
 }
 
 /**
+ * An instance whose node failed with an unknown outcome that this fan-out's own join
+ * absorbed (`unknownOutcomes`): a recomputed join gets the recorded failure back rather than
+ * running the uncertain node again. One an inner join absorbed leaves the instance to run
+ * again, so its other failures are retried; a live one runs again, which only a resume by
+ * hand reaches.
+ */
+function absorbedUnknownOutcome(
+  scope: ComposeInstanceScope,
+  identity: string,
+  scopeName: string
+): ComposeInstanceOutcome | undefined {
+  const under = scope.unknownOutcomes.filter(outcome =>
+    outcome.invocation?.fanOutPath?.some(
+      frame => frame.scope === scope.fanOutScopeName && frame.identity === identity
+    )
+  );
+  const own = under.some(outcome => outcome.absorbedBy === scope.fanOutScopeName);
+  if (!own || under.some(outcome => outcome.absorbedBy === undefined)) return undefined;
+  return {
+    status: 'failed',
+    output: '',
+    error:
+      scope.resumeSnapshot.failedNodes.get(scopeName)?.error ??
+      `instance ${scopeName} failed with an unknown outcome`,
+  };
+}
+
+/**
  * Execute one composed fan-out instance: thread it whole when it already completed,
  * otherwise run the composed body via runLayers in its own context, threading inner
  * nodes that already completed. The authored node ids remain ordinary DAG ids inside
@@ -428,12 +495,23 @@ export async function runComposeInstance(
 ): Promise<ComposeInstanceOutcome> {
   let expanded: { nodes: DagNode[]; primarySink: string } | { error: string };
   try {
+    const boundaryScope = [
+      boundaryIdComponent(scope.ctx.stepNamePrefix),
+      scope.ctx.loopGroupPath.map(frame => boundaryIdComponent(frame.groupId)).join('.'),
+      boundaryIdComponent(scope.node.id),
+      boundaryIdComponent(snapshot.identity),
+    ].join('/');
+    // A node that arrived through an include was authored in that block's file; the
+    // run's own nodes were authored in the run's workflow.
+    const composed = readComposedMeta(scope.node);
     expanded = expandComposeInstance(
       scope.node,
       snapshot.identity,
       snapshot.inputs,
       scope.definition,
-      scope.commandContents
+      scope.commandContents,
+      composed !== undefined ? composed.pack : scope.ctx.workflowPack,
+      boundaryScope
     );
   } catch (err) {
     expanded = { error: (err as Error).message };
@@ -451,6 +529,8 @@ export async function runComposeInstance(
   if (prior !== undefined) return threadedOutcome(prior);
 
   const stepNamePrefix = `${scopeName}__`;
+  const absorbed = absorbedUnknownOutcome(scope, snapshot.identity, scopeName);
+  if (absorbed !== undefined) return absorbed;
   const threaded = threadCompletedInnerNodes(expanded.nodes, priorOutputs, stepNamePrefix);
   let priorUsage: InstanceRun['priorUsage'];
   try {

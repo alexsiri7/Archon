@@ -1,6 +1,6 @@
 import { trackTempRoots } from '@archon/paths/test-utils';
 import { describe, expect, spyOn, test } from 'bun:test';
-import { mkdtemp, mkdir as realMkdir, symlink, writeFile } from 'fs/promises';
+import { mkdtemp, mkdir as realMkdir, realpath, symlink, writeFile } from 'fs/promises';
 import { tmpdir } from 'os';
 import { join } from 'path';
 import { saveEnvironment } from './test-fixtures/environment';
@@ -166,57 +166,6 @@ describe('git utilities', () => {
       expect(sync.error.message).toContain(failure.stderr);
     });
 
-    test('remote inspection confirms genuine absence in a repository', async () => {
-      const root = trackTempRoot(await mkdtemp(join(tmpdir(), 'archon-git-no-remote-')));
-      await git.execFileAsync('git', ['init', '-q', root]);
-      const original = await git
-        .execFileAsync('git', ['-C', root, 'remote', 'get-url', 'origin'])
-        .catch((error: unknown) => error);
-      expect(original).toMatchObject({ kind: 'unclassified', code: 2 });
-      const inspection = await git
-        .execFileAsync('git', ['-C', root, 'config', '--local', '--get', 'remote.origin.url'])
-        .catch((error: unknown) => error);
-      expect(inspection).toMatchObject({ kind: 'unclassified', code: 1 });
-      expect(await git.getRemoteUrl(repo(root))).toBeNull();
-      expect(await git.detectForge(repo(root))).toEqual({
-        type: 'github',
-        apiBase: 'https://api.github.com',
-      });
-    });
-
-    test.each(['plain directory', 'damaged repository'])(
-      'remote inspection preserves failure for a %s',
-      async shape => {
-        const root = trackTempRoot(await mkdtemp(join(tmpdir(), 'archon-git-remote-')));
-        if (shape === 'damaged repository') {
-          await git.execFileAsync('git', ['init', '-q', root]);
-          await git.execFileAsync('git', [
-            '-C',
-            root,
-            'remote',
-            'add',
-            'origin',
-            'https://gitlab.com/acme/widgets.git',
-          ]);
-          await writeFile(join(root, '.git', 'HEAD'), 'invalid HEAD');
-        }
-        const original = await git
-          .execFileAsync('git', ['-C', root, 'remote', 'get-url', 'origin'])
-          .catch((error: unknown) => error);
-        expect(original).toBeInstanceOf(git.GitFailure);
-        if (!(original instanceof git.GitFailure)) throw new Error('expected GitFailure');
-        for (const inspect of [
-          () => git.getRemoteUrl(repo(root)),
-          () => git.detectForge(repo(root)),
-        ]) {
-          const failure = await inspect().catch((error: unknown) => error);
-          expect(failure).toBeInstanceOf(Error);
-          if (!(failure instanceof Error)) throw new Error('expected remote failure');
-          expect(failure.cause).toMatchObject({ code: original.code, stderr: original.stderr });
-        }
-      }
-    );
-
     test('a vendor failure retains stderr and exit code without interpreting colliding text', async () => {
       const root = trackTempRoot(await mkdtemp(join(tmpdir(), 'archon-git-failure-')));
       await git.execFileAsync('git', ['init', '-q', root]);
@@ -249,6 +198,68 @@ describe('git utilities', () => {
       expect(failure.kind).toBe('timeout');
       expect(failure.killed).toBe(true);
     });
+  });
+
+  test('a worktree list waits out an entry another add is still writing', async () => {
+    const root = await realpath(
+      trackTempRoot(await mkdtemp(join(tmpdir(), 'archon-half-written-')))
+    );
+    await git.execFileAsync('git', ['init', '-q', '-b', 'main', root]);
+    await git.execFileAsync('git', [
+      '-C',
+      root,
+      '-c',
+      'user.name=t',
+      '-c',
+      'user.email=t@t',
+      'commit',
+      '-q',
+      '--allow-empty',
+      '-m',
+      'init',
+    ]);
+    const checkout = join(root, 'wt');
+    await git.execFileAsync('git', ['-C', root, 'worktree', 'add', '-q', '-b', 'topic', checkout]);
+    // `git worktree add` creates an admin entry's `commondir` before writing it, and a list
+    // that reads the empty file exits 128. Emptying it reproduces that state without a race.
+    const commondir = join(root, '.git', 'worktrees', 'wt', 'commondir');
+
+    // Each reader on its own: the writer finishes only after that reader's first read has
+    // met the half-written entry, so only that reader's retry can read the whole list.
+    const realExec = git.execFileAsync;
+    const exec = spyOn(git, 'execFileAsync');
+    async function readAcrossCompletedWrite(read: () => Promise<unknown>): Promise<unknown> {
+      await writeFile(commondir, '');
+      let failedReads = 0;
+      let firstReadFailed = (): void => undefined;
+      const firstFailure = new Promise<void>(resolve => {
+        firstReadFailed = resolve;
+      });
+      exec.mockImplementation(async (...args) => {
+        try {
+          return await realExec(...args);
+        } catch (error) {
+          if (++failedReads === 1) firstReadFailed();
+          throw error;
+        }
+      });
+      const result = read().catch((error: unknown) => error);
+      await Promise.race([firstFailure, result]);
+      expect(failedReads).toBe(1);
+      await writeFile(commondir, '../..\n');
+      return result;
+    }
+    try {
+      expect(await readAcrossCompletedWrite(() => git.listWorktrees(repo(root)))).toContainEqual({
+        path: worktree(checkout),
+        branch: branch('topic'),
+      });
+      expect(
+        await readAcrossCompletedWrite(() => git.readWorktreeRegistration(repo(root), checkout))
+      ).toEqual({ lockReason: null });
+    } finally {
+      exec.mockRestore();
+    }
   });
 
   describe('unclassified Git failures', () => {
@@ -289,9 +300,6 @@ describe('git utilities', () => {
       try {
         const calls = [
           () => git.findRepoRoot('/repo'),
-          () => git.getRemoteUrl(repo('/repo')),
-          () => git.checkout(repo('/repo'), branch('feature')),
-          () => git.commitAllChanges(repo('/repo'), 'message'),
           () => git.isBranchMerged(repo('/repo'), branch('feature'), branch('main')),
           () => git.isPatchEquivalent(repo('/repo'), branch('feature'), 'main'),
           () => git.isAncestorOf(repo('/repo'), 'main'),

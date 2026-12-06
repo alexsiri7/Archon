@@ -5,9 +5,8 @@ import {
   preparedWorkflowLaunchSchema,
   resourceStartOverlapSchema,
   resourceStartRequestStatusSchema,
-  startBindingPreparationStatusSchema,
+  startBindingInspectionSchema,
   sourceReceiptOutcomeSchema,
-  resourceStartBindingIntentSchema,
   resourceStartDispositionSchema,
   sourceReceiptInputSchema,
 } from '../schemas/resource-start';
@@ -46,7 +45,9 @@ export const slotSchema = (source: string) =>
     ),
     queue: z.array(z.string()),
   });
-export const requestSchema = z.object({
+// The file store writes requests and receipts back from their parsed value, so both keep
+// keys a newer binary added.
+export const requestSchema = z.looseObject({
   id: z.string(),
   resource: z.string(),
   hostId: z.string(),
@@ -70,20 +71,12 @@ export const requestEnvelopeSchema = requestSchema.pick({ resource: true, status
   status: z.literal('admitted'),
   launch: z.unknown(),
 });
-export const bindingSchema = z.object({
-  receiptId: z.string(),
-  bindingId: z.string(),
-  bindingRevision: z.string().nullable(),
-  hostId: z.string().nullable(),
-  status: startBindingPreparationStatusSchema,
-  ownerId: z.string().nullable(),
-  error: z.string().nullable(),
-  intent: resourceStartBindingIntentSchema.nullable(),
+export const bindingSchema = startBindingInspectionSchema.extend({
   requestIds: z.array(z.string()),
 });
-export const bindingInspectionSchema = bindingSchema.omit({ requestIds: true });
 export const receiptFieldsSchema = sourceReceiptInputSchema.strip();
-export const receiptSchema = sourceReceiptInputSchema.extend({
+export const receiptSchema = sourceReceiptInputSchema.loose().extend({
+  sourceActor: sourceReceiptInputSchema.shape.sourceActor.unwrap().loose().nullable(),
   outcome: sourceReceiptOutcomeSchema,
   reason: z.string().nullable(),
   bindings: z.array(bindingSchema),

@@ -1,6 +1,8 @@
 import { isWorkflowExecutionInterruption } from './execution-interruption';
 import { runChildWorkflow } from './child-runs';
 import { layerRunCredentials } from './run-credential-env';
+import { runRepositorySource } from './run-forge-access';
+import { observeRunItemMerge } from './item-merge-observe';
 import { admitWorkflowRun, recordRunCheckoutBaseline } from './run-admission';
 import { resolveRunDispatch, type RunDispatch } from './run-dispatch';
 import { prepareRunPaths, type PreparedRunPaths } from './run-paths';
@@ -33,7 +35,7 @@ import {
 import type { ChildWorkflowOutcome, RunChildWorkflowArgs } from './dag/child-run';
 import type { IWorkflowPlatform, ReleaseVerificationImages, WorkflowDeps } from './deps';
 import type { RunPhase } from './executor-shared';
-import { runWithAdoptedRunDir } from './workflow-variables';
+import { runWithAdoptedRunDir, runWithRunRepository } from './workflow-variables';
 import { withContainerArtifactsRoot } from './artifact-writes';
 import { announceRunStart } from './run-start';
 import { WorkflowExecutionHandoffError } from './engine-port';
@@ -82,6 +84,11 @@ type ResumePayload =
       /** The prior pass's failures; replayed only when `resumeCause` is `continue_after_wait`. */
       priorFailedNodes?: Map<string, PriorFailedNode>;
       resumeCause?: ResumeCause;
+      /**
+       * The pass was claimed by an operator's resume by hand. Only such a pass re-drives a
+       * child that holds an unknown outcome; absent, it does not.
+       */
+      claimedByHand?: boolean;
       priorUsage?: PriorRunUsage;
       priorNodeSessions?: readonly WorkflowRunNodeSession[];
     }
@@ -90,6 +97,7 @@ type ResumePayload =
       priorCompletedNodes?: undefined;
       priorFailedNodes?: undefined;
       resumeCause?: undefined;
+      claimedByHand?: undefined;
       priorUsage?: undefined;
       priorNodeSessions?: undefined;
     };
@@ -99,11 +107,13 @@ type ResumePayload =
  * so call sites stay readable as new options accrue.
  *
  * To resume a prior run, obtain the run, prior outputs, and prior usage from
- * `hydrateResumableRun` from `./run-resume` (or look up via `findResumableRun` and hydrate)
+ * `hydrateResumableRun` from `./run-resume`
  * and spread them in. The executor never queries the store for a prior run on
  * its own; that decision belongs at the call site.
  */
 export type ExecuteWorkflowOptions = ResumePayload & {
+  /** Refuse a fresh run whose workflow's `resource:` is full instead of waiting for a slot. */
+  noWait?: boolean;
   /** Binds host termination handling to the admitted execution, before any node can publish a pause. */
   onExecutionClaimed?: (claim: string | null) => void;
   /** Transfers scratch cleanup to a host that must drain it after reporting the outcome. */
@@ -122,9 +132,9 @@ export type ExecuteWorkflowOptions = ResumePayload & {
   /** Already resolved checkout base, including unresolved empty; recorded resumes take priority. */
   resolvedBaseBranch?: string;
   /**
-   * Per-dispatch base-branch override (CLI `--base <branch>`), the top
-   * precedence level for `$BASE_BRANCH` — above repo config and the codebase
-   * default. Mirrors `IsolationRequest.baseOverride`, which does the same for
+   * Per-dispatch base-branch override (CLI `--base <branch>`, else the landing branch of
+   * the item the fresh run is on), the top precedence level for `$BASE_BRANCH` — above
+   * repo config and the codebase default. Mirrors `IsolationRequest.baseOverride`, which does the same for
    * the worktree cut-from, so one flag drives both halves of "base". Passing
    * the override through `baseBranch` instead would rank it BELOW
    * `worktree.baseBranch`, so a repo with that config set would cut its
@@ -215,6 +225,8 @@ export type ExecuteWorkflowOptions = ResumePayload & {
    * dispatch; the executor only records provenance.
    */
   adoptedFromRunId?: string;
+  /** The item a fresh run belongs to, written once on the row this call creates. */
+  item?: string;
   /** How `adoptedFromRunId` continues: estate adoption or fresh-lane supersession. */
   continuationMode?: ContinuationMode;
   /** One model-binding phase: raw at invocation boundaries, resolved for child runs. */
@@ -317,6 +329,9 @@ export async function executeWorkflow(
   keepAwake.acquire();
   const leaveRunExecution = enterRunExecution(workflowRun.id);
   const exit: RunExitState = { executionStopped: false, terminalStatusWriteFailed: false };
+  // Built once the run's GitHub credential is layered: an end before then reads nothing,
+  // rather than reading the forge as whoever the host's ambient credential names.
+  let observeMerge: (() => Promise<void>) | undefined;
   try {
     const sourced = await establishAdoptedRunSource(
       deps,
@@ -341,7 +356,15 @@ export async function executeWorkflow(
       { runId: workflowRun.id, cwd, codebaseId: opts.codebaseId, artifactsDir: paths.artifactsDir },
       withArtifactWrites
     );
+    if (workflowRun.item_id !== null)
+      observeMerge = onceObservedMerge(deps, workflowRun, dispatch.prepared.config);
     await recordRunGraph(deps, workflow, workflowRun);
+    const runRepository = await runRepositoryValue(
+      deps,
+      workflow,
+      workflowRun,
+      dispatch.execution.execContext
+    );
     await announceRunStart(
       deps,
       platform,
@@ -359,13 +382,16 @@ export async function executeWorkflow(
     // from a node re-enters
     // `executeWorkflow` and scopes its own (absent) adoption.
     const dagResult = await runWithAdoptedRunDir(adoptedRunDir, () =>
-      withArtifactWrites(() =>
-        executeDagWorkflow(
-          dagArgs(deps, platform, conversationId, cwd, workflow, workflowRun, opts, {
-            dispatch,
-            paths,
-            workflowSourceRoots,
-          })
+      runWithRunRepository(runRepository, () =>
+        withArtifactWrites(() =>
+          executeDagWorkflow(
+            dagArgs(deps, platform, conversationId, cwd, workflow, workflowRun, opts, {
+              dispatch,
+              paths,
+              workflowSourceRoots,
+              observeItemMerge: observeMerge,
+            })
+          )
         )
       )
     );
@@ -399,6 +425,8 @@ export async function executeWorkflow(
     leaveRunExecution();
     if (!exit.terminalStatusWriteFailed) {
       if (!exit.executionStopped) await failRunLeftRunning(deps, workflowRun.id);
+      if (!exit.executionStopped && observeMerge)
+        await observeMergeAfterEnd(deps, workflowRun.id, observeMerge);
       await releaseScratchOnExit(deps, workflowRun, opts.deferScratchCleanup);
       await releaseResourcesOnExit(
         deps,
@@ -542,6 +570,29 @@ function withDeclaredInputDefaults(
   };
 }
 
+/**
+ * The run's `ARCHON_RUN_REPOSITORY`, read once from the inputs the run executes with and
+ * the project's registered repository URL; `''` for a container run, which cannot reach
+ * the host's forge. Fresh runs, continuations and `workflow:` children all pass here.
+ */
+async function runRepositoryValue(
+  deps: WorkflowDeps,
+  workflow: ResolvedWorkflow,
+  workflowRun: WorkflowRun,
+  execContext: ExecutionContext
+): Promise<string> {
+  if (execContext.kind !== 'host') return '';
+  const executingRun = withDeclaredInputDefaults(workflow, workflowRun);
+  const codebase =
+    executingRun.codebase_id === null
+      ? null
+      : await deps.store.getCodebase(executingRun.codebase_id);
+  const inputs = readSubrunMetadata(
+    executingRun.metadata as Record<string, unknown> | undefined
+  ).inputs;
+  return JSON.stringify(runRepositorySource(workflow, inputs, codebase?.repository_url ?? null));
+}
+
 function dagArgs(
   deps: WorkflowDeps,
   platform: IWorkflowPlatform,
@@ -554,6 +605,7 @@ function dagArgs(
     dispatch: RunDispatch;
     paths: PreparedRunPaths;
     workflowSourceRoots: ExecuteDagWorkflowOptions['workflowSourceRoots'];
+    observeItemMerge: ExecuteDagWorkflowOptions['observeItemMerge'];
   }
 ): ExecuteDagWorkflowOptions {
   const { dispatch, paths } = run;
@@ -597,6 +649,7 @@ function dagArgs(
         resolvedModelOverrides,
         effectiveRunConfig,
         baseBranch,
+        opts.claimedByHand === true,
         opts.resolveChildIsolation
       ),
     priorUsage: opts.priorUsage,
@@ -605,7 +658,38 @@ function dagArgs(
     // read-only at the SAME absolute path inside the container, so one source-roots
     // value means the same thing on both sides of the boundary.
     workflowSourceRoots: run.workflowSourceRoots,
+    observeItemMerge: run.observeItemMerge,
   };
+}
+
+/**
+ * The run's end observes its item's merge at most once per execution: a completing run
+ * before its completion write, so every start that write creates sees the merge, and any
+ * other end once its terminal status is written.
+ */
+function onceObservedMerge(
+  deps: WorkflowDeps,
+  workflowRun: WorkflowRun,
+  config: RunDispatch['prepared']['config']
+): () => Promise<void> {
+  let observed: Promise<void> | undefined;
+  // The env the run's own script nodes reach the forge with: the host's, under the run's
+  // prepared env (project config, stored project env, run config and GitHub credential).
+  const runEnv = async () => ({ ...process.env, ...config.envVars });
+  return () => (observed ??= observeRunItemMerge(deps.store, workflowRun, runEnv));
+}
+
+/** A run that ended is observed; one still running or paused is not. */
+async function observeMergeAfterEnd(
+  deps: WorkflowDeps,
+  runId: string,
+  observeMerge: () => Promise<void>
+): Promise<void> {
+  const status = await deps.store.getWorkflowRunStatus(runId).catch((err: unknown) => {
+    getLog().warn({ workflowRunId: runId, err }, 'executor.merge_observe_status_read_failed');
+    return null;
+  });
+  if (status !== null && isTerminalRunStatus(status)) await observeMerge();
 }
 
 // Only an execution that still owns running work may invoke this backstop.

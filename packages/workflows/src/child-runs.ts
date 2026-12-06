@@ -15,7 +15,9 @@ import {
   prepareRunAiConfiguration,
   type PreparedRunAiConfiguration,
 } from './run-preflight';
+import { assertRunForgeAccess } from './run-forge-access';
 import { hydrateResumableRun, inspectResumableRun } from './run-resume';
+import { readLiveUnknownOutcomes } from './unknown-outcome';
 import {
   prepareWorkflowSource,
   withCapturedSource,
@@ -29,6 +31,7 @@ import type {
   WorkflowSource,
   WorkflowWithSource,
 } from './schemas';
+import { runFilesRetiredMessage } from './schemas/workflow-run';
 import { findWorkflowLoadError } from './schemas/workflow';
 import { SUBRUN_METADATA_KEYS, runInputsMetadata } from './schemas';
 import type { WorkflowRunConfigInput } from './schemas/run-config';
@@ -39,11 +42,15 @@ import {
   WorkflowSourceUnavailableError,
   isSourceReadFailure,
   isSystemError,
-  recordSelectedWorkflow,
+  resolveChildBaseDefinitions,
   resolveChildDiscoveryRoot,
   resolveChildInstalledPacks,
+  preparedSourceConfigRoot,
+  runProjectConfigRoot,
   type InstalledPacksRoot,
 } from './workflow-source';
+import { withChildDefinitions } from './workflow-source/child-definitions';
+import type { BaseRunDefinitions } from './schemas/run-metadata';
 
 /** Depth cap on the `workflow:` sub-run tree (D9). A node nested deeper fails fast. */
 const CHILD_WORKFLOW_DEPTH_CAP = 5;
@@ -135,6 +142,8 @@ interface ChildLaunch {
   readonly resolvedModelOverrides: ResolvedRunModelOverrides;
   readonly runConfig: WorkflowRunConfigInput | undefined;
   readonly parentBaseBranch: string;
+  /** The parent's pass was claimed by an operator's resume by hand. */
+  readonly parentClaimedByHand: boolean;
   readonly resolveChildIsolation: ChildIsolationResolver | undefined;
 }
 
@@ -164,6 +173,7 @@ export async function runChildWorkflow(
   resolvedModelOverrides: ResolvedRunModelOverrides,
   runConfig: WorkflowRunConfigInput | undefined,
   parentBaseBranch: string,
+  parentClaimedByHand: boolean,
   resolveChildIsolation?: ChildIsolationResolver
 ): Promise<ChildWorkflowOutcome> {
   const launch: ChildLaunch = {
@@ -173,8 +183,15 @@ export async function runChildWorkflow(
     resolvedModelOverrides,
     runConfig,
     parentBaseBranch,
+    parentClaimedByHand,
     resolveChildIsolation,
   };
+  const held = await heldByUnknownOutcome(launch);
+  if (held !== undefined) return held;
+  // A child whose files retention retired has no source to run again from; say so before
+  // preparing it from its recorded configuration.
+  const retired = args.resumeChild && runFilesRetiredMessage(args.resumeChild.run);
+  if (retired) return failedOutcome(retired, args.resumeChild?.run.id);
   const parentSource = await readParentSource(launch);
   // Refusals and recursive execution share one owner until adoption or disposal.
   return withCapturedSource(async owner => {
@@ -187,31 +204,56 @@ export async function runChildWorkflow(
     if (guard.stopped) return guard.outcome;
     const inputs = resolveChildInputs(args, workflow);
     if (inputs.stopped) return inputs.outcome;
-    const prepared = await prepareChildAiConfiguration(launch, workflow);
+    const prepared = await prepareChildAiConfiguration(
+      launch,
+      workflow,
+      inputs.value,
+      source.value
+    );
     if (prepared.stopped) return prepared.outcome;
-    const placement = await resolveChildPlacement(launch, prepared.value);
+    const placement = await resolveChildPlacement(launch, prepared.value.config);
     if (placement.stopped) return placement.outcome;
     const start = await startChildRun(launch, {
       source: source.value,
       workflow,
-      inputs: inputs.value,
-      prepared: prepared.value,
+      inputs: prepared.value.inputs,
+      prepared: prepared.value.config,
       placement: placement.value,
     });
     if (start.stopped) return start.outcome;
     return executeChildRun(launch, owner, {
       workflow,
       source: workflowSource,
-      prepared: prepared.value,
+      prepared: prepared.value.config,
       cwd: placement.value.cwd,
       start: start.value,
     });
   });
 }
 
+/**
+ * A child that holds a live unknown outcome is re-driven only by a parent pass an operator
+ * resumed by hand; a parent continued by itself gets the child's settled outcome back, as
+ * for any terminal child, so its `trigger_rule` or `join` decides. This read settles the
+ * common case; the failed child's claim (`resumeFailedChildRun`) refuses one that came to
+ * hold an unknown outcome after it.
+ */
+async function heldByUnknownOutcome({
+  deps,
+  args,
+  parentClaimedByHand,
+}: ChildLaunch): Promise<ChildWorkflowOutcome | undefined> {
+  const child = args.resumeChild?.run;
+  if (child === undefined || parentClaimedByHand) return undefined;
+  const live = await readLiveUnknownOutcomes(deps.store, child);
+  return live.length === 0 ? undefined : childOutcomeFromRun(child);
+}
+
 interface ParentSource {
   readonly root: string | undefined;
   readonly installedFrom: InstalledPacksRoot | undefined;
+  /** Set when the parent's definitions came from the base branch: `root` is its capture. */
+  readonly base: { definitions: BaseRunDefinitions; commandFolder: string | undefined } | undefined;
 }
 
 // A `workflow:` child freezes its own source AT ITS OWN START, from the parent's
@@ -221,15 +263,37 @@ interface ParentSource {
 // discovering from the capture rather than from the live directory is what stops the
 // child executing one moment's YAML against another moment's scripts.
 // Installed packs are the exception: the child takes them from the parent's capture.
+// A parent whose definitions came from the base branch has no single authoring directory:
+// its child starts from the parent's captured definitions with the parent's execution
+// checkout changes laid on top, so a child written or fixed there is still the one run.
 async function readParentSource({ args }: ChildLaunch): Promise<ParentSource> {
   try {
+    const installedFrom = await resolveChildInstalledPacks(args.parentRun.metadata);
+    const base = await resolveChildBaseDefinitions(args.parentRun.metadata);
+    if (base)
+      return {
+        root: base.projectRoot,
+        installedFrom,
+        base: { definitions: base.definitions, commandFolder: base.commandFolder },
+      };
     return {
       root: await resolveChildDiscoveryRoot(args.parentRun.metadata),
-      installedFrom: await resolveChildInstalledPacks(args.parentRun.metadata),
+      installedFrom,
+      base: undefined,
     };
   } catch (err) {
     throw parentSourceUnreadable(args.cwd, err);
   }
+}
+
+/**
+ * The commit the parent's checkout started at, which the child's layer is measured from.
+ * A parent with no recorded start reads from its definitions' commit, which a fresh
+ * worktree is cut at.
+ */
+function parentStart(parentRun: WorkflowRun, definitions: BaseRunDefinitions): string {
+  const baseline = parentRun.checkout_baseline;
+  return baseline?.kind === 'git' && baseline.commit ? baseline.commit : definitions.commit;
 }
 
 async function captureChildSource(
@@ -238,13 +302,31 @@ async function captureChildSource(
   owner: CapturedSourceOwner
 ): Promise<ChildPhase<PreparedWorkflowSource>> {
   const sourceRoot = parentSource.root ?? args.cwd;
+  const installed =
+    parentSource.installedFrom !== undefined ? { installedFrom: parentSource.installedFrom } : {};
   try {
-    const childSource = await prepareWorkflowSource(deps, {
-      sourceRoot,
-      ...(parentSource.installedFrom !== undefined
-        ? { installedFrom: parentSource.installedFrom }
-        : {}),
-    });
+    const { base } = parentSource;
+    const childSource =
+      base === undefined || parentSource.root === undefined
+        ? await prepareWorkflowSource(deps, { sourceRoot, ...installed })
+        : await withChildDefinitions(
+            {
+              parentProject: parentSource.root,
+              definitions: base.definitions,
+              checkout: args.cwd,
+              since: parentStart(args.parentRun, base.definitions),
+              commandFolder: base.commandFolder,
+              loadConfig: deps.loadConfig,
+            },
+            composed =>
+              prepareWorkflowSource(deps, {
+                sourceRoot: composed.root,
+                origin: args.cwd,
+                includeProjectConfig: true,
+                definitions: composed.definitions,
+                ...installed,
+              })
+          );
     owner.hold(childSource);
     return proceed(childSource);
   } catch (err) {
@@ -273,8 +355,10 @@ async function resolveChildWorkflow(
     // check for `workflow:` targets. Discovery runs HERE, when the node executes,
     // so a run can author a workflow mid-flight and then execute it as a governed
     // child run; a load-time check would compile, pass every existing test, and
-    // silently delete that capability. Recorded in the constitution's case-law
-    // table (.archon/workflow-language-constitution.md) and locked by
+    // silently delete that capability. A parent whose definitions came from the base
+    // branch keeps it through `withChildDefinitions`, which lays what the run wrote in its
+    // checkout on the parent's capture. Recorded in the constitution's case-law table
+    // (.archon/workflow-language-constitution.md) and locked by
     // `describe('workflow: late resolution is a deliberate affordance')` in
     // child-runs.late-resolution.test.ts.
     const { workflows, errors } = await discoverWorkflowsWithConfig(
@@ -289,9 +373,6 @@ async function resolveChildWorkflow(
     );
     childWorkflow = workflows.find(w => w.workflow === resolved);
     if (!childWorkflow) loadError = findWorkflowLoadError(errors, childWorkflowName);
-    if (childWorkflow) {
-      await recordSelectedWorkflow(childSource.anchor.root, childWorkflow.workflow.name);
-    }
   } catch (err) {
     if (isSourceReadFailure(err)) throw parentSourceUnreadable(childSource.anchor.root, err);
     return refuse(`Failed to resolve sub-run '${childWorkflowName}': ${(err as Error).message}`);
@@ -359,12 +440,22 @@ function resolveChildInputs(
 
 async function prepareChildAiConfiguration(
   { deps, args, resolvedModelOverrides, runConfig }: ChildLaunch,
-  childWorkflow: ResolvedWorkflow
-): Promise<ChildPhase<PreparedRunAiConfiguration>> {
+  childWorkflow: ResolvedWorkflow,
+  inputs: Record<string, JsonValue> | undefined,
+  childSource: PreparedWorkflowSource
+): Promise<
+  ChildPhase<{
+    config: PreparedRunAiConfiguration;
+    inputs: Record<string, JsonValue> | undefined;
+  }>
+> {
   const { resumeChild } = args;
   const configCwd = resumeChild?.run.working_path ?? args.cwd;
   try {
     const childPrepared = await prepareRunAiConfiguration(deps, childWorkflow, configCwd, {
+      configRoot: resumeChild
+        ? runProjectConfigRoot(resumeChild.run.metadata, configCwd)
+        : preparedSourceConfigRoot(childSource, configCwd),
       codebaseId: args.codebaseId,
       userId: args.userId,
       ...(resumeChild
@@ -374,7 +465,15 @@ async function prepareChildAiConfiguration(
       ...(runConfig ? { runConfig } : {}),
     });
     await assertRunCredentials(deps, childPrepared, { cwd: configCwd });
-    return proceed(childPrepared);
+    if (resumeChild) return proceed({ config: childPrepared, inputs });
+    // A child run executes on the host; it does not inherit a parent's container.
+    const checkedInputs = await assertRunForgeAccess(deps, childWorkflow, childPrepared, {
+      cwd: configCwd,
+      settingsCwd: configCwd,
+      codebaseId: args.codebaseId,
+      supplied: inputs,
+    });
+    return proceed({ config: childPrepared, inputs: checkedInputs });
   } catch (error) {
     return refuse((error as Error).message, resumeChild?.run.id);
   }
@@ -518,17 +617,16 @@ async function resumeFailedChildRun(
   childRun: WorkflowRun,
   childSource: PreparedWorkflowSource
 ): Promise<ChildRunStart> {
-  const hydrated = await hydrateResumableRun(launch.deps, childRun);
-  if (hydrated) {
-    return {
-      opts: { ...hydrated, ...inheritedChildOptions(launch, childSource) },
-      runId: hydrated.preCreatedRun.id,
-    };
-  }
-  const preCreatedRun = await launch.deps.store.resumeWorkflowRun(childRun.id);
+  // A parent continued by itself claims the child as an automatic continuation, so the
+  // store refuses it if the child holds an unknown outcome by the time of the claim.
+  const hydrated = await hydrateResumableRun(
+    launch.deps,
+    childRun,
+    launch.parentClaimedByHand ? undefined : { kind: 'redrive' }
+  );
   return {
-    opts: { preCreatedRun, ...inheritedChildOptions(launch, childSource) },
-    runId: preCreatedRun.id,
+    opts: { ...hydrated, ...inheritedChildOptions(launch, childSource) },
+    runId: hydrated.preCreatedRun.id,
   };
 }
 
@@ -539,7 +637,7 @@ async function recoverCancelledChildRun(
 ): Promise<ChildRunStart> {
   const { deps } = launch;
   const inspection = await inspectResumableRun(deps, childRun);
-  const completedNodeIds = new Set(inspection?.priorCompletedNodes.keys() ?? []);
+  const completedNodeIds = new Set(inspection.priorCompletedNodes.keys());
   const priorNodeSessions = (await deps.store.listWorkflowRunNodeSessions(childRun.id)).filter(
     row => completedNodeIds.has(row.node_id)
   );
@@ -547,13 +645,10 @@ async function recoverCancelledChildRun(
   return {
     opts: {
       preCreatedRun,
-      ...(inspection
-        ? {
-            priorCompletedNodes: inspection.priorCompletedNodes,
-            priorUsage: inspection.priorUsage,
-            priorNodeSessions,
-          }
-        : {}),
+      priorCompletedNodes: inspection.priorCompletedNodes,
+      priorUsage: inspection.priorUsage,
+      priorNodeSessions,
+      claimedByHand: launch.parentClaimedByHand,
       ...inheritedChildOptions(launch, childSource),
     },
     runId: preCreatedRun.id,

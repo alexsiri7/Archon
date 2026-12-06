@@ -10,6 +10,7 @@ import { LEGACY_VENDOR_ALIASES } from '@archon/providers/credential-catalog';
 import { getSchemaSQL } from '../bundled-schema';
 import { runEventsSql } from '../run-events-sql';
 import { metricRecordsSql } from '../workflow-metrics';
+import { queuedItemStartsSql, receiptBindingsSql, skippedItemStartsSql } from '../resource-starts';
 import { SqliteAdapter, sqliteDialect } from './sqlite';
 import { isSqliteSchemaCurrent } from './sqlite-schema-state';
 import { prepareAll, prepareGet } from './sqlite-statements';
@@ -206,6 +207,32 @@ describe('SqliteAdapter upgrade path', () => {
     await reopened.close();
 
     expect(columnsOf(path, 'remote_agent_workflow_runs')).toContain('outcome');
+  });
+});
+
+describe('item titles on an existing database', () => {
+  test('an items table from before titles gains the column, and its items read untitled', async () => {
+    const path = await upgradeFixturePath();
+    await new SqliteAdapter(path).close();
+    const raw = new Database(path);
+    try {
+      raw.run('ALTER TABLE remote_agent_items DROP COLUMN title');
+      raw.run("INSERT INTO remote_agent_items (project_key, key) VALUES ('acme/web', 'issue-1')");
+    } finally {
+      raw.close();
+    }
+
+    // Twice: the second open finds the column there.
+    await new SqliteAdapter(path).close();
+    const upgraded = new SqliteAdapter(path);
+    try {
+      const items = await upgraded.query<{ key: string; title: string | null }>(
+        'SELECT key, title FROM remote_agent_items'
+      );
+      expect(items.rows).toEqual([{ key: 'issue-1', title: null }]);
+    } finally {
+      await upgraded.close();
+    }
   });
 });
 
@@ -560,5 +587,35 @@ describe('idx_workflow_events_run_type', () => {
       detail: string;
     }[];
     expect(plan.map(row => row.detail).join('\n')).toContain('idx_workflow_events_run_type');
+  });
+});
+
+describe('item start indexes', () => {
+  test('are created on an existing database and serve the item reads', async () => {
+    const path = await upgradeFixturePath();
+    await new SqliteAdapter(path).close();
+    const raw = new Database(path);
+    try {
+      raw.run('DROP INDEX idx_resource_start_item');
+      raw.run('DROP INDEX idx_resource_start_receipt');
+    } finally {
+      raw.close();
+    }
+
+    await new SqliteAdapter(path).close();
+
+    const plan = (sql: string): string =>
+      (raw_query(path, `EXPLAIN QUERY PLAN ${sql}`) as { detail: string }[])
+        .map(row => row.detail)
+        .join('\n');
+    expect(plan(skippedItemStartsSql)).toContain(
+      'USING INDEX idx_resource_start_item (item_id=? AND status=?)'
+    );
+    expect(plan(queuedItemStartsSql)).toContain(
+      'USING INDEX idx_resource_start_item (item_id=? AND status=?)'
+    );
+    expect(plan(receiptBindingsSql)).toContain(
+      'USING INDEX idx_resource_start_receipt (receipt_id=? AND binding_id=?)'
+    );
   });
 });

@@ -28,6 +28,16 @@ process.env.DATABASE_URL = '';
 // run inside the Archon container at the container's real /.archon.
 process.env.ARCHON_DOCKER = '';
 process.env.WORKSPACE_PATH = '';
+// A suite run inside an Archon node inherits that node's identity, and a CLI command
+// under test would act as the outer run. A test of a node's call sets its own.
+process.env.WORKFLOW_ID = '';
+process.env.ARCHON_NODE_EXECUTION = '';
+// An operator's shell, or the Archon node a suite runs in, can name a real sources file.
+// `workflow wake`, `trigger check`, the wake-schedule install and a server boot would then
+// observe the operator's tracker with the operator's credentials (#6124). A test that
+// covers observation sets its own fixture file. '' rather than delete: a Bun child's .env
+// loading would restore a deleted key.
+process.env.ARCHON_WEBHOOK_SOURCES = '';
 // isDocker() owns the signal list; fail the process rather than run against a home
 // it would override.
 if (getArchonHome() !== testArchonHome) {

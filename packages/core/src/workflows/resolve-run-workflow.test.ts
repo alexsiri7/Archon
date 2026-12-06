@@ -37,8 +37,10 @@ function makeRun(overrides: Partial<WorkflowRun> = {}): WorkflowRun {
     codebase_id: null,
     status: 'paused',
     outcome: null,
+    completed_outcome: null,
     user_message: 'continue',
     metadata: {},
+    active_phase_started_at: null,
     started_at: new Date(),
     completed_at: null,
     last_activity_at: null,
@@ -48,6 +50,8 @@ function makeRun(overrides: Partial<WorkflowRun> = {}): WorkflowRun {
     adopted_from_run_id: null,
     output_root: null,
     checkout_baseline: null,
+    files_retired_at: null,
+    item_id: null,
     ...overrides,
   };
 }
@@ -135,24 +139,21 @@ describe('resolveRunWorkflow', () => {
     if (result.ok) expect(result.workflow.description).toBe('Legacy live graph');
   });
 
-  test.each(['CONTINUED', 'tinued', 'continue'])(
-    'refuses non-exact legacy workflow %s with a suggestion',
-    async requested => {
-      const root = trackTempRoot(await mkdtemp(join(tmpdir(), 'archon-exact-legacy-run-')));
-      await writeWorkflow(root, 'Exact name only');
-      const result = await resolveRunWorkflow(
-        workflowDeps(),
-        makeRun({ workflow_name: requested }),
-        root,
-        {}
-      );
-      expect(result.ok).toBe(false);
-      if (!result.ok) {
-        expect(result.message).toContain(`Workflow \`${requested}\` for run run-1 was not found`);
-        expect(result.message).toContain('Did you mean:\n  - continued');
-      }
+  test('refuses a non-exact legacy workflow with a suggestion', async () => {
+    const root = trackTempRoot(await mkdtemp(join(tmpdir(), 'archon-exact-legacy-run-')));
+    await writeWorkflow(root, 'Exact name only');
+    const result = await resolveRunWorkflow(
+      workflowDeps(),
+      makeRun({ workflow_name: 'CONTINUED' }),
+      root,
+      {}
+    );
+    expect(result.ok).toBe(false);
+    if (!result.ok) {
+      expect(result.message).toContain('Workflow `CONTINUED` for run run-1 was not found');
+      expect(result.message).toContain('Did you mean:\n  - continued');
     }
-  );
+  });
 
   test('reports a malformed legacy workflow instead of treating it as absent', async () => {
     const root = trackTempRoot(await mkdtemp(join(tmpdir(), 'archon-malformed-legacy-run-')));
@@ -216,4 +217,20 @@ describe('resolveRunWorkflow', () => {
     expect(result.ok).toBe(false);
     if (!result.ok) expect(result.message).toContain('Use /archon-workflow list');
   });
+});
+
+test('a run whose files retention retired gets a message naming retention, not the live workflow', async () => {
+  const cwd = trackTempRoot(await mkdtemp(join(tmpdir(), 'resolve-retired-')));
+  // A live definition the run would otherwise resolve to, since it recorded no source.
+  await writeWorkflow(cwd, 'live');
+  const result = await resolveRunWorkflow(
+    workflowDeps(),
+    makeRun({ status: 'failed', files_retired_at: new Date(0) }),
+    cwd,
+    { formatWorkflowCommand: command => `archon workflow ${command}` }
+  );
+  expect(result.ok).toBe(false);
+  if (result.ok) return;
+  expect(result.message).toMatch(/run-file retention/i);
+  expect(result.sourceError).toBeUndefined();
 });

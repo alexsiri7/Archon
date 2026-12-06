@@ -4,7 +4,6 @@ import {
   classifyIsolationError,
   ExistingBranchDivergedError,
   isKnownIsolationError,
-  IsolationBlockedError,
   IsolationFailure,
   recordCleanupFailure,
   WorktreePostCreateError,
@@ -123,27 +122,5 @@ describe('typed isolation failures', () => {
     expect(classifyIsolationError(failure)).toBe(
       '**Error:** Branch "fix/timeout-retry" already exists Cleanup failed: permission denied'
     );
-  });
-});
-
-describe('IsolationBlockedError', () => {
-  test('has correct name', () => {
-    const err = new IsolationBlockedError('blocked', 'creation_failed');
-    expect(err.name).toBe('IsolationBlockedError');
-  });
-
-  test('has correct reason', () => {
-    const err = new IsolationBlockedError('blocked', 'creation_failed');
-    expect(err.reason).toBe('creation_failed');
-  });
-
-  test('is instanceof Error', () => {
-    const err = new IsolationBlockedError('blocked', 'creation_failed');
-    expect(err).toBeInstanceOf(Error);
-  });
-
-  test('has correct message', () => {
-    const err = new IsolationBlockedError('test message', 'creation_failed');
-    expect(err.message).toBe('test message');
   });
 });

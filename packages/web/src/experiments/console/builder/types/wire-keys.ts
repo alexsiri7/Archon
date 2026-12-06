@@ -23,6 +23,7 @@ export const WIRE_KEY_ROLES = {
   id: 'id',
 
   description: 'base',
+  display: 'base',
   depends_on: 'base',
   when: 'base',
   trigger_rule: 'base',
@@ -39,6 +40,7 @@ export const WIRE_KEY_ROLES = {
   skills: 'base',
   plugins: 'base',
   agents: 'base',
+  tools: 'base',
   effort: 'base',
   maxBudgetUsd: 'base',
   systemPrompt: 'base',

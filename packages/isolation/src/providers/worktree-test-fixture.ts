@@ -69,6 +69,7 @@ mock.module('node:fs/promises', () => ({
 /** The real implementations, for a test that needs one behind its spy. */
 export const realGit = {
   getCanonicalRepoPath: git.getCanonicalRepoPath,
+  readWorktreeRegistration: git.readWorktreeRegistration,
   syncWorkspace: git.syncWorkspace,
 };
 
@@ -99,7 +100,7 @@ export const ranGit = (token: string): boolean => gitCalls().some(args => args.i
 
 export const syncResult = (
   branch = 'main',
-  mode: git.WorkspaceSyncMode = 'fast-forward'
+  mode: git.WorkspaceSyncMode = 'fetch-only'
 ): git.WorkspaceSyncResult => ({
   branch: git.toBranchName(branch),
   synced: true,

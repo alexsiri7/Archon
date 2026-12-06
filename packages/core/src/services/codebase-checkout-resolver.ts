@@ -1,6 +1,6 @@
 import type { Codebase } from '../types';
 import { resolve, relative, isAbsolute, sep } from 'node:path';
-import { canonicalizeProjectPath } from '@archon/paths';
+import { canonicalizeProjectPath, projectKeyForCodebase } from '@archon/paths';
 import {
   findRepoRoot,
   CanonicalRepoPathUnavailableError,
@@ -65,6 +65,25 @@ async function findPrimaryCheckoutCodebase(
   }
 }
 
+/**
+ * A checkout that shares its Git common directory with more than one registered codebase, so
+ * which project it is in cannot be said. Typed so a bulk reader can isolate this one checkout
+ * without matching the message.
+ */
+export class CheckoutCodebaseAmbiguousError extends Error {
+  constructor(
+    readonly cwd: string,
+    readonly commonGitDir: string,
+    paths: string
+  ) {
+    super(
+      `Checkout ${cwd} matches multiple registered codebases through Git directory ` +
+        `${commonGitDir}: ${paths}. Register this exact checkout or remove the ambiguity.`
+    );
+    this.name = 'CheckoutCodebaseAmbiguousError';
+  }
+}
+
 /** The one registered repository checkout that shares the checkout's Git common directory. */
 async function findCodebaseByCommonGitDir(
   cwd: string,
@@ -79,10 +98,7 @@ async function findCodebaseByCommonGitDir(
 
   if (matches.length > 1) {
     const paths = matches.map(codebase => codebase.default_cwd).join(', ');
-    throw new Error(
-      `Checkout ${cwd} matches multiple registered codebases through Git directory ` +
-        `${checkoutIdentity.commonGitDir}: ${paths}. Register this exact checkout or remove the ambiguity.`
-    );
+    throw new CheckoutCodebaseAmbiguousError(cwd, checkoutIdentity.commonGitDir, paths);
   }
   return matches[0] ?? null;
 }
@@ -114,7 +130,7 @@ export async function resolveCodebaseForPath(
   if (exact?.kind === 'folder') return { codebase: exact, repoRoot: null };
   // Repository roots always come from Git: runs record this string as their working
   // path, and on Windows it differs from the canonical `default_cwd` (separators,
-  // 8.3 short names), so returning `cwd` would hide runs from `--resume`.
+  // 8.3 short names), so returning `cwd` would mismatch the runs recorded there.
   const repoRoot = await findRepoRoot(cwd);
   if (exact) return { codebase: exact, repoRoot };
   const parent = await deps.findCodebaseByPathPrefix(cwd);
@@ -136,4 +152,25 @@ export async function resolveCodebaseForPath(
     codebase: repoRoot ? await findCodebaseForCheckoutPath(repoRoot, deps) : parent,
     repoRoot,
   };
+}
+
+/** The project registered at `cwd`, or null when none is registered there yet. */
+export async function registeredProjectForPath(
+  cwd: string,
+  deps: Parameters<typeof resolveCodebaseForPath>[1]
+): Promise<Codebase | null> {
+  return (await resolveCodebaseForPath(cwd, deps)).codebase;
+}
+
+/**
+ * The key of the project registered at `cwd`, or null when none is registered there yet.
+ * Resource-start preparation resolves `cwd` the same way and registers an unknown checkout
+ * as a new project, so null is never a project that already exists.
+ */
+export async function registeredProjectKeyForPath(
+  cwd: string,
+  deps: Parameters<typeof resolveCodebaseForPath>[1]
+): Promise<string | null> {
+  const { codebase } = await resolveCodebaseForPath(cwd, deps);
+  return codebase ? projectKeyForCodebase(codebase, codebase.default_cwd) : null;
 }
