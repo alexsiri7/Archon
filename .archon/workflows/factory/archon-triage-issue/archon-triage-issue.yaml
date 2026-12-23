@@ -6,15 +6,15 @@ description: |
 
   Lightweight workflow:
   1. Fetch the issue from GitHub
-  2. Classify as bug, enhancement, or skip (haiku — fast and cheap)
+  2. Classify as bug, enhancement, or skip (small tier — fast and cheap)
   3. Apply the label and remove archon:triage-in-progress
 
 provider: claude
-model: haiku
+model: small
 
 nodes:
   - id: extract-issue-number
-    model: haiku
+    model: small
     prompt: |
       Extract the GitHub issue number from this message.
 
@@ -34,7 +34,7 @@ nodes:
     depends_on: [extract-issue-number]
 
   - id: classify
-    model: haiku
+    model: small
     prompt: |
       Classify this GitHub issue as exactly one of: bug, enhancement, skip
 
