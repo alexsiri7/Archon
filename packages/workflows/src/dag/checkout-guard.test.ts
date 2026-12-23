@@ -4,7 +4,7 @@ import { join } from 'path';
 import { tmpdir } from 'os';
 import { mkdir, writeFile, readFile, rm, symlink } from 'fs/promises';
 import * as fsPromises from 'node:fs/promises';
-import { snapshotCheckout, checkoutSnapshotExcludes } from './checkout-guard';
+import { GuardedLayer, snapshotCheckout, checkoutSnapshotExcludes } from './checkout-guard';
 import * as git from '@archon/git';
 import { removeTempTree } from '@archon/paths/test-utils';
 import type { ExecNode, DagNode } from '../schemas';
@@ -523,6 +523,43 @@ describe('executeDagWorkflow -- node-level mutates_checkout: false (#2771)', () 
     expect(readerError).toContain('guarded siblings `writer`');
   });
 
+  // Waits until `test` holds, failing the node at the bound.
+  const until = (test: string): string =>
+    `i=0; while ! ${test}; do i=$((i+1)); [ $i -gt 40 ] && exit 1; sleep 0.1; done; `;
+
+  it('a sibling edit that is put back fails no guarded node', async () => {
+    await writeFile(join(testDir, 'tracked.txt'), 'original\n');
+    await initRepo(testDir);
+    // The reader ends while the edit is in place; the writer undoes it only after that.
+    const deps = await runGuardedLayer({
+      writer:
+        until('[ -f "$ARTIFACTS_DIR/reader" ]') +
+        'echo mutated > tracked.txt; ' +
+        until('[ -f "$ARTIFACTS_DIR/reader-done" ]') +
+        'sleep 1; echo original > tracked.txt',
+      reader:
+        'mkdir -p "$ARTIFACTS_DIR" && touch "$ARTIFACTS_DIR/reader"; ' +
+        until('grep -q mutated tracked.txt') +
+        'touch "$ARTIFACTS_DIR/reader-done"',
+    });
+    expect(nodeFailedError(deps, 'reader')).toBeUndefined();
+    expect(nodeFailedError(deps, 'writer')).toBeUndefined();
+    expect(deps.store.completeWorkflowRun).toHaveBeenCalledTimes(1);
+    expect(await readFile(join(testDir, 'tracked.txt'), 'utf8')).toBe('original\n');
+  });
+
+  it('a sibling that fails after its edit does not leave the others waiting', async () => {
+    await initRepo(testDir);
+    const deps = await runGuardedLayer({
+      writer: until('[ -f "$ARTIFACTS_DIR/reader" ]') + 'touch stray.txt; sleep 1; exit 3',
+      reader:
+        'mkdir -p "$ARTIFACTS_DIR" && touch "$ARTIFACTS_DIR/reader"; ' + until('[ -f stray.txt ]'),
+    });
+    // The writer keeps its own failure; the edit it left still fails the reader.
+    expect(nodeFailedError(deps, 'writer')).not.toContain('mutates_checkout');
+    expect(nodeFailedError(deps, 'reader')).toContain('stray.txt');
+  });
+
   it('a loop declaring mutates_checkout: false still serializes its layer', async () => {
     await initRepo(testDir);
     const mockDeps = createMockDeps();
@@ -627,5 +664,25 @@ describe('executeDagWorkflow -- node-level mutates_checkout: false (#2771)', () 
       true
     );
     expect(nodeFailedError(deps, 'guarded')).toBeUndefined();
+  });
+});
+
+describe('GuardedLayer', () => {
+  it('settles when the last running node leaves, however often it leaves', async () => {
+    const layer = new GuardedLayer();
+    layer.enter('a');
+    layer.enter('b');
+    layer.leave('a');
+    layer.leave('a');
+    let settled = false;
+    const waiting = layer.settled().then(() => {
+      settled = true;
+    });
+    await Promise.resolve();
+    expect(settled).toBe(false);
+    layer.leave('b');
+    await waiting;
+    expect([...layer.snapshotted]).toEqual(['a', 'b']);
+    await layer.settled();
   });
 });

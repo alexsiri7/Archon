@@ -39,7 +39,7 @@ import {
 } from './run-context';
 import { resolveRunInputs } from './references';
 import { formatPersistedNodeOutput, persistedExecutionOutput } from './node-output';
-import { isCheckoutGuarded } from './checkout-guard';
+import { GuardedLayer, isCheckoutGuarded } from './checkout-guard';
 import { checkComposedBlockBoundaries, checkTriggerRule } from './trigger-rule';
 import { skipNode } from './skip-node';
 import { dispatchNode } from './dispatch';
@@ -95,11 +95,11 @@ async function runLayer(
   // siblings whose internal execution would overlap the window), that sibling's
   // legitimate write would be blamed on the guarded node: such a mixed layer runs
   // sequentially. A layer of guarded nodes only runs concurrently, since no node in
-  // it may write: the writer still sees its own write and fails, and a sibling
-  // whose window overlapped fails with it, its error naming the siblings.
+  // it may write: a write still there when they have all finished fails the writer and
+  // every sibling whose window overlapped, its error naming the siblings.
   const guardedCount = layer.filter(isCheckoutGuarded).length;
   const serializeLayer = guardedCount > 0 && guardedCount < layer.length;
-  const guardedLayerSnapshots = serializeLayer ? undefined : new Set<string>();
+  const guardedLayer = serializeLayer ? undefined : new GuardedLayer();
   // A nested interaction can persist a pause before its ordinary sibling settles.
   // Settle ordinary peers first inside loop bodies so admission sees their failures.
   const phases = ctx.interactionAdmission
@@ -114,7 +114,7 @@ async function runLayer(
       phase,
       isParallelLayer,
       serializeLayer,
-      guardedLayerSnapshots,
+      guardedLayer,
       pause
     );
 
@@ -129,7 +129,7 @@ async function runLayerPhase(
   layer: readonly DagNode[],
   isParallelLayer: boolean,
   serializeLayer: boolean,
-  guardedLayerSnapshots: Set<string> | undefined,
+  guardedLayer: GuardedLayer | undefined,
   pause: OperatorPauseBoundary | undefined
 ): Promise<{ failed: boolean; stopped: boolean }> {
   const peers =
@@ -148,7 +148,7 @@ async function runLayerPhase(
           ...ctx,
           currentExecution: undefined,
           interactionAdmission: peers?.[index].admission ?? ctx.interactionAdmission,
-          guardedLayerSnapshots,
+          guardedLayer,
           nodeInvocation: invocation,
         };
         let settled: LayerNodeResult;
@@ -183,6 +183,8 @@ async function runLayerPhase(
           await releaseInvocationScratch(nodeCtx, node, invocation.id);
           settled = await recordPreExecutionFailure(nodeCtx, node, error);
         } finally {
+          // A node that threw past its guard must not keep its siblings waiting.
+          guardedLayer?.leave(node.id);
           peers?.[index].finished();
         }
         // Outside the handler: never over the node's record. Only true assigns: no peer clears it.

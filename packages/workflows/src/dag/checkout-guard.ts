@@ -98,17 +98,49 @@ export async function snapshotCheckout(
 }
 
 /**
- * Take a `mutates_checkout: false` node's pre-run snapshot and record it in its
- * concurrent layer's snapshot set, so a sibling's violation can name it. Returns
+ * The guarded nodes of one concurrent layer, which share a checkout. A node that sees the
+ * tree changed cannot tell a lasting write from one a sibling is about to undo, so it
+ * leaves the layer and waits for the rest before it is judged. Leaving first is what
+ * keeps two waiting nodes from waiting for each other.
+ */
+export class GuardedLayer {
+  /** Every node that took its snapshot; add-only, so a violation can name finished ones. */
+  readonly snapshotted = new Set<string>();
+  private readonly running = new Set<string>();
+  private waiters: (() => void)[] = [];
+
+  enter(nodeId: string): void {
+    this.snapshotted.add(nodeId);
+    this.running.add(nodeId);
+  }
+
+  /** Idempotent: the guard calls it when a node's work ends, the layer walker when it threw. */
+  leave(nodeId: string): void {
+    if (!this.running.delete(nodeId) || this.running.size > 0) return;
+    const waiters = this.waiters;
+    this.waiters = [];
+    for (const resume of waiters) resume();
+  }
+
+  /** Resolves once no guarded node of the layer is still working. */
+  async settled(): Promise<void> {
+    if (this.running.size === 0) return;
+    await new Promise<void>(resume => this.waiters.push(resume));
+  }
+}
+
+/**
+ * Take a `mutates_checkout: false` node's pre-run snapshot and enter it in its
+ * concurrent layer, so a sibling's violation can name it and wait for it. Returns
  * `undefined` for an undeclared node: nothing to assert.
  */
 export async function snapshotGuardedNode(
-  ctx: Pick<RunLayersContext, 'cwd' | 'guardedLayerSnapshots'>,
+  ctx: Pick<RunLayersContext, 'cwd' | 'guardedLayer'>,
   node: DagNode,
   excludeDirs: readonly string[]
 ): Promise<CheckoutSnapshot | undefined> {
   if (node.mutates_checkout !== false) return undefined;
-  ctx.guardedLayerSnapshots?.add(node.id);
+  ctx.guardedLayer?.enter(node.id);
   return snapshotCheckout(ctx.cwd, excludeDirs);
 }
 
@@ -120,31 +152,9 @@ export function isCheckoutGuarded(node: DagNode): boolean {
   return node.mutates_checkout === false && (isExecNode(node) || isAgentNode(node));
 }
 
-/**
- * Enforce a node's `mutates_checkout: false` declaration (#2771): when the node ran
- * successfully but the pre-run snapshot changed, rewrite its result to a failure that
- * names the node and lists what moved, and persist the standard `node_failed` event so
- * the violation surfaces like any other node failure. Applied OUTSIDE the retry loop so
- * the failure is non-retryable by construction — retrying a node that provably mutates
- * would only multiply the damage. A node that already failed keeps its own attributable
- * outcome; an absent snapshot (`undefined`) means the check could not run and is skipped.
- */
-export async function assertCheckoutUntouched(
-  node: DagNode,
-  cwd: string,
-  excludeDirs: readonly string[],
-  before: CheckoutSnapshot | undefined,
-  result: NodeExecutionResult,
-  deps: WorkflowDeps,
-  logDir: string,
-  guardedLayerSnapshots: ReadonlySet<string> | undefined
-): Promise<NodeExecutionResult> {
-  if (node.mutates_checkout !== false || before === undefined || result.state !== 'completed') {
-    return result;
-  }
-  const after = await snapshotCheckout(cwd, excludeDirs);
-  if (after === undefined) return result;
-  const changed = [...new Set([...before.keys(), ...after.keys()])].filter(path => {
+/** The paths whose status or content differs between two snapshots. */
+function changedPathsBetween(before: CheckoutSnapshot, after: CheckoutSnapshot): string[] {
+  return [...new Set([...before.keys(), ...after.keys()])].filter(path => {
     const a = before.get(path);
     const b = after.get(path);
     return (
@@ -155,9 +165,57 @@ export async function assertCheckoutUntouched(
       a.content.value !== b.content.value
     );
   });
+}
+
+/**
+ * Enforce a node's `mutates_checkout: false` declaration (#2771): when the node ran
+ * successfully but the pre-run snapshot changed, rewrite its result to a failure that
+ * names the node and lists what moved, and persist the standard `node_failed` event so
+ * the violation surfaces like any other node failure. Applied OUTSIDE the retry loop so
+ * the failure is non-retryable by construction — retrying a node that provably mutates
+ * would only multiply the damage. A node that already failed keeps its own attributable
+ * outcome; an absent snapshot (`undefined`) means the check could not run and is skipped.
+ *
+ * In a concurrent layer a change is judged only once every guarded sibling has finished:
+ * a sibling that edits a file and puts it back would otherwise fail whichever node ended
+ * in between, and with it a run whose checkout is intact. A change still there fails.
+ */
+export async function assertCheckoutUntouched(
+  node: DagNode,
+  cwd: string,
+  excludeDirs: readonly string[],
+  before: CheckoutSnapshot | undefined,
+  result: NodeExecutionResult,
+  deps: WorkflowDeps,
+  logDir: string,
+  guardedLayer: GuardedLayer | undefined
+): Promise<NodeExecutionResult> {
+  guardedLayer?.leave(node.id);
+  if (node.mutates_checkout !== false || before === undefined || result.state !== 'completed') {
+    return result;
+  }
+  const after = await snapshotCheckout(cwd, excludeDirs);
+  if (after === undefined) return result;
+  let changed = changedPathsBetween(before, after);
   if (changed.length === 0) return result;
+  const concurrentGuardedSiblings = [...(guardedLayer?.snapshotted ?? [])].filter(
+    id => id !== node.id
+  );
+  if (guardedLayer !== undefined && concurrentGuardedSiblings.length > 0) {
+    await guardedLayer.settled();
+    const settled = await snapshotCheckout(cwd, excludeDirs);
+    // An unreadable tree cannot show that the change was undone: keep the one observed.
+    const lasting = settled === undefined ? changed : changedPathsBetween(before, settled);
+    if (lasting.length === 0) {
+      getLog().warn(
+        { nodeId: node.id, siblings: concurrentGuardedSiblings, changed: changed.slice(0, 10) },
+        'dag_mutates_checkout_change_undone'
+      );
+      return result;
+    }
+    changed = lasting;
+  }
   const changedPaths = changed.sort().slice(0, 10).join(', ');
-  const concurrentGuardedSiblings = [...(guardedLayerSnapshots ?? [])].filter(id => id !== node.id);
   const error =
     concurrentGuardedSiblings.length === 0
       ? `Node \`${node.id}\` declared \`mutates_checkout: false\` but modified the working tree: ${changedPaths}`

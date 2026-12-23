@@ -5,7 +5,7 @@ import type { InteractionAdmission } from '../interaction-admission';
 import { newNodeInvocation, startNodeExecution } from '../node-execution';
 import { observeCheckout } from '../checkout-observation';
 import { buildAiNodeEnvironment, hostCliEnvironment } from '../exec-environment';
-import { isCheckoutGuarded } from './checkout-guard';
+import { type GuardedLayer, isCheckoutGuarded } from './checkout-guard';
 import type { NodeExecutionResult } from '../node-record-serialization';
 import type { FanOutFrame, NodeExecutionRecord, NodeInvocation } from '../schemas/node-execution';
 import type { CheckoutObservation } from '../schemas/checkout-observation';
@@ -201,14 +201,13 @@ export interface RunLayersContext extends RunInputs, RunDerived {
   /** Last captured attempt for this isolated dispatch; unexpected failures retain its attribution. */
   currentExecution?: NodeExecutionRecord;
   /**
-   * Ids of the nodes in this concurrent layer that have taken their
-   * `mutates_checkout: false` snapshot in this run, shared by the layer's nodes. A
-   * violation names the others as nodes that also ran in the layer; add-only, so a
-   * named node may have finished before the write. A node that was skipped or
-   * reused from a prior run never snapshots and is never named. Undefined when the
-   * layer runs sequentially. Set per layer; never inherited.
+   * The `mutates_checkout: false` nodes that took their snapshot in this concurrent layer,
+   * shared by the layer's nodes. A violation waits for them and names them as nodes that
+   * also ran in the layer; a named node may have finished before the write. A node that was
+   * skipped or reused from a prior run never enters. Undefined when the layer runs
+   * sequentially. Set per layer; never inherited.
    */
-  guardedLayerSnapshots?: Set<string>;
+  guardedLayer?: GuardedLayer;
   bodyGateOwner?: { nodeId: string; bodyGateId: string; iteration: number };
   unfinishedInvocations?: DagResumeSnapshot['unfinishedInvocations'];
   loopUsageBaselines?: DagResumeSnapshot['loopUsageBaselines'];

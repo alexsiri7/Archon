@@ -42,6 +42,6 @@ export async function runExecNode(
     output,
     ctx.deps,
     ctx.logDir,
-    ctx.guardedLayerSnapshots
+    ctx.guardedLayer
   );
 }
