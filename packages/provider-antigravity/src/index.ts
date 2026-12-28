@@ -12,7 +12,7 @@ export const descriptor: ProviderPluginDescriptor = {
   protocol: PROVIDER_PLUGIN_PROTOCOL,
   id: ANTIGRAVITY_PROVIDER_ID,
   displayName: 'Google Antigravity',
-  version: '0.1.0',
+  version: '0.2.0',
   capabilities,
   // agy keeps its own OAuth login under ~/.gemini; Archon delivers no credential.
   credentials: { kind: 'static', specs: [] },

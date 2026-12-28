@@ -281,6 +281,55 @@ describe('antigravity provider', () => {
     );
   });
 
+  describe('structured output', () => {
+    const schema = {
+      type: 'object',
+      properties: { done: { type: 'boolean' }, detail: { type: 'object' } },
+      required: ['done'],
+    };
+    const ask = async (
+      response: string,
+      record?: Spawned[]
+    ): Promise<ProviderChunk | undefined> => {
+      const stdout = JSON.stringify({ event: 'result', result: { status: 'SUCCESS', response } });
+      const chunks = await collect(
+        new AntigravityProvider(player({ stdout }, record)).sendQuery('task', '/work', undefined, {
+          outputFormat: { type: 'json_schema', schema },
+        })
+      );
+      return chunks.find(chunk => chunk.type === 'result');
+    };
+
+    test('the schema follows the task in the prompt', async () => {
+      const record: Spawned[] = [];
+      await ask('{"done":true}', record);
+      const print = record[0]?.args.find(arg => arg.startsWith('--print=')) ?? '';
+      expect(print.startsWith('--print=task\n')).toBe(true);
+      expect(print).toContain(JSON.stringify(schema, null, 2));
+    });
+
+    test.each([
+      ['bare', '{"done":true}'],
+      ['fenced', '```json\n{"done":true}\n```\n'],
+      ['after prose with braces', 'I changed `{ a }` first.\n\n{"done":true}'],
+    ])('reads a %s object', async (_name, response) => {
+      expect(await ask(response)).toMatchObject({ structuredOutput: { done: true } });
+    });
+
+    test('a nested object is not taken for the answer', async () => {
+      expect(await ask('{"done":true,"detail":{"x":1}}')).toMatchObject({
+        structuredOutput: { done: true, detail: { x: 1 } },
+      });
+    });
+
+    test.each([['All done.'], ['{"other":1}'], ['{"done":tr']])(
+      'reports none for %s, so the engine asks again',
+      async response => {
+        expect(await ask(response)).not.toHaveProperty('structuredOutput');
+      }
+    );
+  });
+
   test('descriptor id matches the plugin executable', () => {
     expect(`archon-provider-${descriptor.id}`).toBe('archon-provider-antigravity');
   });

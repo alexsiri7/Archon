@@ -13,6 +13,7 @@ import {
   type SendQueryOptions,
 } from '@archon/provider-contract';
 import { AgyTurnMapper, parseAgyLine } from './stream';
+import { augmentPrompt } from './structured';
 
 export const ANTIGRAVITY_PROVIDER_ID = 'antigravity';
 export const DEFAULT_MODEL = 'gemini-3.8-flash-medium';
@@ -35,7 +36,8 @@ export const capabilities: ProviderCapabilities = {
   plugins: false,
   agents: false,
   toolRestrictions: false,
-  structuredOutput: false,
+  structuredOutput: 'best-effort', // the schema travels in the prompt
+  structuredOutputCorrection: 'fresh-session',
   requiresAllPropertiesRequired: false,
   envInjection: true,
   costControl: false,
@@ -146,7 +148,9 @@ export class AntigravityProvider implements IAgentProvider {
   ): AsyncGenerator<ProviderChunk> {
     const config = readConfig(options);
     const model = options?.model ?? config.model ?? DEFAULT_MODEL;
-    const fullPrompt = composePrompt(prompt, options);
+    const schema = options?.outputFormat?.schema;
+    const task = schema ? augmentPrompt(prompt, schema) : prompt;
+    const fullPrompt = composePrompt(task, options);
 
     let promptDir: string | undefined;
     let promptArg = fullPrompt;
@@ -169,7 +173,7 @@ export class AntigravityProvider implements IAgentProvider {
     // `-p=<prompt>` keeps a prompt that starts with "-" from being read as a flag.
     args.push(`--print=${promptArg}`);
 
-    const mapper = new AgyTurnMapper(model);
+    const mapper = new AgyTurnMapper(model, schema);
     const signal = options?.abortSignal;
     let child: ChildProcess;
     try {

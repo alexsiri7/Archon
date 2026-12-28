@@ -1,5 +1,6 @@
 import { truncateToolOutput, type ProviderChunk, type TokenUsage } from '@archon/provider-contract';
 import { buildFailure, parseAgyError } from './failure';
+import { parseReply, type JsonSchema } from './structured';
 
 /** The NDJSON events `agy --output-format stream-json` prints (agy 1.3). */
 interface AgyUsage {
@@ -50,7 +51,10 @@ export class AgyTurnMapper {
   private resultSeen = false;
   private resultFailed = false;
 
-  constructor(private readonly requestedModel?: string) {}
+  constructor(
+    private readonly requestedModel?: string,
+    private readonly schema?: JsonSchema
+  ) {}
 
   get sawResult(): boolean {
     return this.resultSeen;
@@ -123,11 +127,13 @@ export class AgyTurnMapper {
     const out = this.closeOpenTools();
     const sessionId = result.conversation_id || this.sessionId;
     if (result.status === 'SUCCESS') {
+      const structuredOutput = this.schema && parseReply(result.response ?? '', this.schema);
       out.push({
         type: 'result',
         ...(sessionId ? { sessionId } : {}),
         text: result.response ?? '',
         stopReason: 'end_turn',
+        ...(structuredOutput ? { structuredOutput } : {}),
         ...(result.usage ? { tokens: toTokens(result.usage) } : { tokensUnknown: true as const }),
         ...(typeof result.num_turns === 'number' ? { numTurns: result.num_turns } : {}),
         ...((this.model ?? this.requestedModel)
