@@ -186,6 +186,13 @@
         "typescript": "^5.0.0",
       },
     },
+    "packages/provider-antigravity": {
+      "name": "@archon/provider-antigravity",
+      "version": "0.1.0",
+      "dependencies": {
+        "@archon/provider-contract": "workspace:*",
+      },
+    },
     "packages/provider-contract": {
       "name": "@archon/provider-contract",
       "version": "0.15.0",
@@ -381,6 +388,8 @@
     "@archon/paths": ["@archon/paths@workspace:packages/paths"],
 
     "@archon/plugin-manifest": ["@archon/plugin-manifest@workspace:packages/plugin-manifest"],
+
+    "@archon/provider-antigravity": ["@archon/provider-antigravity@workspace:packages/provider-antigravity"],
 
     "@archon/provider-contract": ["@archon/provider-contract@workspace:packages/provider-contract"],
 

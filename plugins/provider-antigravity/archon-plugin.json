@@ -1,0 +1,8 @@
+{
+  "schemaVersion": 1,
+  "kind": "provider",
+  "name": "provider-antigravity",
+  "description": "Google Antigravity (agy CLI) as an Archon agent provider.",
+  "executable": "archon-provider-antigravity",
+  "compatibility": { "archon": ">=0.15.0" }
+}
